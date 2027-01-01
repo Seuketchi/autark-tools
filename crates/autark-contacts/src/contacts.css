@@ -49,10 +49,6 @@ window.contacts:not(.frost) .people row:selected .sub {
   color: @accent_text;
 }
 
-window.contacts:not(.frost) .detail {
-  padding: 32px 40px;
-}
-
 window.contacts:not(.frost) .detail .name {
   font-size: 26px;
   font-weight: 600;
@@ -98,41 +94,17 @@ window.contacts:not(.frost) button.danger {
   color: @danger;
 }
 
-window.editor:not(.frost) {
-  background-color: @surface;
-  color: @text;
-  font-family: "Geist", "Inter", sans-serif;
-}
-
-window.editor:not(.frost) .field-label {
-  color: @text3;
-  font-size: 12px;
-}
-
-window.editor:not(.frost) button.primary {
-  border-radius: 8px;
-  background-color: @accent;
-  background-image: none;
-  color: @on_accent;
-  border: none;
-}
-
-window.editor:not(.frost) button.danger {
-  color: @danger;
-}
-
 /* Frost: the shared app sheet (autark-common's app.css) draws the window, header, sidebar glass, capsule search,
    selected rows, buttons, section labels, cards and empty states; this lays them out for Contacts. Tokens and
    var() only. */
 
-window.contacts.frost,
-window.editor.frost {
+window.contacts.frost {
   font-family: "Geist", "Inter", sans-serif;
   font-size: 13px;
 }
 
 window.contacts.frost .people entry.app-search {
-  margin: var(--space-3) var(--space-3) var(--space-1);
+  margin: 0 10px;
 }
 
 window.contacts.frost .people row {
@@ -164,13 +136,8 @@ window.contacts.frost .status {
   color: @text3;
 }
 
-window.contacts.frost .status.error,
-window.editor.frost .status.error {
+window.contacts.frost .status.error {
   color: @danger;
-}
-
-window.contacts.frost .detail {
-  padding: var(--space-6);
 }
 
 window.contacts.frost .detail .name {
@@ -189,17 +156,6 @@ window.contacts.frost .detail .value {
 
 window.contacts.frost .detail .field-label {
   margin-top: var(--space-4);
-}
-
-/* The editor: a small panel of fields; the shared sheet draws the fields (entry, and .app-field on the notes). */
-window.editor.frost {
-  background-color: @ground;
-}
-
-window.editor.frost .field-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: @text2;
 }
 
 /* The values sit in cards of rows: a row with room above and below a wrapped line, and the line taking the width. */
@@ -231,13 +187,6 @@ window.contacts.frost.app-pane .people .app-empty,
 window.contacts.frost.app-pane .people .app-empty image,
 window.contacts.frost.app-pane .people .app-empty > label {
   color: @text;
-}
-
-window.contacts.frost.app-pane .people .status.error {
-  margin: 0 var(--space-2) var(--space-2);
-  border-radius: var(--radius-control);
-  background-color: @surface;
-  color: @danger;
 }
 
 /* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset

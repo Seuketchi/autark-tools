@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod add_account_test;
 mod backend;
+mod css;
 mod editor;
 mod logic;
 #[cfg(test)]
@@ -22,7 +23,7 @@ fn main() -> glib::ExitCode {
     let app = gtk::Application::builder()
         .application_id("org.autark.Contacts")
         .build();
-    app.connect_startup(|_| autark_common::app::install(include_str!("contacts.css")));
+    app.connect_startup(|_| autark_common::app::install(css::SHEET));
     let served = backend.clone();
     app.connect_startup(move |_| {
         // The service lives as long as the process; a name already taken (a second copy) isn't an error.

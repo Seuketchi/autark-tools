@@ -25,7 +25,10 @@ identical except for the bar's clock text.
   same reason. See "Files on a fake laptop" below.
 - `notes.sh` is how Notes is shot and tested: **never `shoot.sh notes`**, which leaves Notes on the real system bus. See
   "Notes on a fake laptop" below.
-- `sandbox.sh` is the bubblewrap part `settings.sh`, `files.sh` and `notes.sh` share; its head says what a script gives it.
+- `pim.sh` is how Mail and Contacts are shot and tested: **never `shoot.sh`** or a hand-started `autark-mail` or
+  `autark-contacts`, which would reach real accounts. See "Mail and Contacts on a fake laptop" below.
+- `sandbox.sh` is the bubblewrap part `settings.sh`, `files.sh`, `notes.sh` and `pim.sh` share; its head says what a script gives
+  it.
 - `session.sh` is the private desktop: its own session bus, `HOME` and short `XDG_RUNTIME_DIR`, and a headless Wayfire
   with `blur`, `session-lock` and `stipc`. Source it from any script that needs one. It unsets the real session's
   sockets, and `wf.py` refuses any runtime directory that isn't a harness one, so nothing here can send a key or a
@@ -167,3 +170,29 @@ notes (no links, 412 notes, a missing folder, a full disk and so on) and the inp
 
 Notes is shot in Frost with the green accent and `window_blur`, as the design is drawn. Its dates are the design's from
 28 December to the year's end, and as many days back from today before that.
+
+## Mail and Contacts on a fake laptop
+
+```sh
+cargo build -p autark-wallpaper -p autark-shot && cargo build -p autark-mail --examples
+cargo build -p autark-contacts --bins --examples
+tests/look/pim.sh before mail before light                     # -> tests/look/out/before.png, 2560x1560
+tests/look/pim.sh before-contacts contacts before dark         # 2000x1400
+MAIL_STATE=offline tests/look/pim.sh offline mail before       # another of fake_mail's situations
+tests/look/mail-fixture.sh dark                                # the Mail 'before' shot, as out/app-dark.png
+tests/look/pim.sh test mail ''                                 # all the crate's tests, ignored ones too
+tests/look/pim.sh selftest                                     # the sandbox holds what it says
+```
+
+Mail is `examples/fake_mail`, the app's windows over two made-up accounts (alex@example.org, alex@example.net) and two
+unsent drafts (`prep/mail-drafts.sh`). Contacts is the real app, with `examples/fake_carddav` as its accounts service
+and address book on the private bus. There is no network, nothing is started by name on either bus, and the real HOME,
+keyring, mail and contacts are not inside.
+
+A shot's state is a file `pim-states/<app>-<name>.sh`: `MAIL_STATE` or `CONTACTS_STATE`, `STEPS`, `SIZE`,
+`AUTARK_PIM_NOW` and `DRAFTS=none`, as the head of `pim.sh` says. A shot of the writing window clicks it open and then
+says `window:New message`:
+
+```sh
+STEPS='click:580,25;window:New message;type:hello' tests/look/pim.sh write mail before   # 1360x1368
+```

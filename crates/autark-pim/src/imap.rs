@@ -80,6 +80,8 @@ pub struct Imap<S: Io> {
     stream: S,
     buffer: Vec<u8>,
     tag: u32,
+    /// The `OK …` that ended the last command: some answers are in it.
+    answer: String,
     pub capabilities: Vec<String>,
 }
 
@@ -94,6 +96,7 @@ impl<S: Io> Imap<S> {
             stream,
             buffer: Vec::new(),
             tag: 0,
+            answer: String::new(),
             capabilities: Vec::new(),
         };
         let greeting = imap.line()?;
@@ -164,6 +167,7 @@ impl<S: Io> Imap<S> {
             if let Some(status) = line.strip_prefix(format!("{tag} ").as_bytes()) {
                 let status = String::from_utf8_lossy(status).into_owned();
                 return if status.to_ascii_uppercase().starts_with("OK") {
+                    self.answer = status;
                     Ok(raw)
                 } else {
                     Err(format!("the server refused: {}", status.trim()))
@@ -440,17 +444,49 @@ impl<S: Io> Imap<S> {
         .map(drop)
     }
 
-    /// Moves a message to another folder: `MOVE` where the server has it, else a copy and a delete.
+    /// Moves a message to another folder: `MOVE` where the server has it, else a copy and a delete. Only that
+    /// message is ever expunged (`UID EXPUNGE`, of UIDPLUS): without it the one moved stays in this folder, marked
+    /// deleted, since a bare `EXPUNGE` would take every message so marked with it.
     pub fn move_to(&mut self, uid: u32, folder: &str) -> Result<(), String> {
+        self.move_with_uid(uid, folder).map(drop)
+    }
+
+    /// `move_to`, and where the message went if the server says (`COPYUID`, of UIDPLUS): the other folder's
+    /// `UIDVALIDITY` and the message's number there.
+    pub fn move_with_uid(&mut self, uid: u32, folder: &str) -> Result<Option<(u32, u32)>, String> {
         let target = quote(&encode_utf7(folder));
         if self.has("MOVE") {
-            return self.run(&format!("UID MOVE {uid} {target}")).map(drop);
+            let raw = self.run(&format!("UID MOVE {uid} {target}"))?;
+            return Ok(self.copied(&raw, uid));
         }
-        self.run(&format!("UID COPY {uid} {target}"))?;
+        let raw = self.run(&format!("UID COPY {uid} {target}"))?;
+        let went = self.copied(&raw, uid);
         self.flag(uid, &["\\Deleted"], true)?;
-        self.run(&format!("UID EXPUNGE {uid}"))
-            .or_else(|_| self.run("EXPUNGE"))
-            .map(drop)
+        if self.has("UIDPLUS") {
+            // Refused, the message stays here marked deleted, as on a server without UIDPLUS. It has moved either
+            // way: to call that a failure would have a second try copy it again.
+            let _ = self.run(&format!("UID EXPUNGE {uid}"));
+        }
+        Ok(went)
+    }
+
+    /// Where message `uid` was copied to, from the last command's answer or the replies `raw` before it.
+    fn copied(&self, raw: &[u8], uid: u32) -> Option<(u32, u32)> {
+        String::from_utf8_lossy(raw)
+            .lines()
+            .filter_map(|line| line.strip_prefix("* "))
+            .chain([self.answer.as_str()])
+            .find_map(|line| copy_uid(line, uid))
+    }
+
+    /// The messages of the open folder with this `Message-ID`, not counting ones marked deleted. An ID that can't
+    /// be sent as a quoted string matches nothing. A server matches a part of the header, so look at what comes back.
+    pub fn find_message_id(&mut self, id: &str) -> Result<Vec<u32>, String> {
+        let id = search_words(id);
+        if id.is_empty() || !id.is_ascii() {
+            return Ok(Vec::new());
+        }
+        self.search(&format!("UNDELETED HEADER Message-ID {}", quote(&id)))
     }
 
     /// Saves `message` in `folder`, marked read, as a copy of what was sent.
@@ -489,6 +525,19 @@ impl<S: Io> Imap<S> {
     pub fn logout(&mut self) {
         let _ = self.run("LOGOUT");
     }
+}
+
+/// `OK [COPYUID validity from to] …` for message `uid` alone: the folder's validity and the new number.
+fn copy_uid(line: &str, uid: u32) -> Option<(u32, u32)> {
+    let code = line.strip_prefix("OK [")?.split_once(']')?.0;
+    let mut words = code.split(' ');
+    if !words.next()?.eq_ignore_ascii_case("COPYUID") {
+        return None;
+    }
+    let validity = words.next()?.parse().ok()?;
+    let from: u32 = words.next()?.parse().ok()?;
+    let to = words.next()?.parse().ok()?;
+    (from == uid).then_some((validity, to))
 }
 
 /// Whether `why` (an error from this module) says the connection itself is gone, as opposed to the server
@@ -541,7 +590,7 @@ fn untagged(raw: &[u8]) -> Result<Vec<Untagged>, String> {
         let _ = rest;
         at += 2;
         let mut cursor = Cursor { raw, at };
-        let mut tokens = cursor.tokens(false)?;
+        let mut tokens = cursor.tokens(0)?;
         at = cursor.at;
         if tokens.is_empty() {
             continue;
@@ -570,14 +619,18 @@ fn untagged(raw: &[u8]) -> Result<Vec<Untagged>, String> {
     Ok(replies)
 }
 
+/// How many lists inside lists a reply may have.
+const DEEPEST_LIST: usize = 50;
+
 struct Cursor<'a> {
     raw: &'a [u8],
     at: usize,
 }
 
 impl Cursor<'_> {
-    /// Tokens up to the end of the line, or up to the `)` that closes the list when `in_list`.
-    fn tokens(&mut self, in_list: bool) -> Result<Vec<Token>, String> {
+    /// Tokens up to the end of the line, or up to the `)` that closes the list when inside one; `depth` is how many
+    /// lists deep.
+    fn tokens(&mut self, depth: usize) -> Result<Vec<Token>, String> {
         let mut tokens = Vec::new();
         loop {
             match self.raw.get(self.at) {
@@ -595,13 +648,17 @@ impl Cursor<'_> {
                     self.at += 1;
                     return Ok(tokens);
                 }
-                Some(b')') if in_list => {
+                Some(b')') if depth > 0 => {
                     self.at += 1;
                     return Ok(tokens);
                 }
                 Some(b'(') => {
+                    // Each list costs stack, here and where it is dropped; what is asked for nests two or three.
+                    if depth == DEEPEST_LIST {
+                        return Err("the server's reply nests too deeply".to_owned());
+                    }
                     self.at += 1;
-                    tokens.push(Token::List(self.tokens(true)?));
+                    tokens.push(Token::List(self.tokens(depth + 1)?));
                 }
                 Some(b'"') => {
                     self.at += 1;
@@ -768,6 +825,19 @@ mod tests {
     use std::io::{Read, Write};
 
     use super::*;
+
+    #[test]
+    fn a_reply_of_lists_inside_lists_is_refused() {
+        // The server chooses how deep: read on a thread with the standard 2 MiB stack, as the apps read.
+        let raw = format!("* 1 FETCH {}\r\n", "(".repeat(200_000));
+        let refused = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || untagged(raw.as_bytes()).is_err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(refused);
+    }
 
     /// A server that has said everything in advance, and records what the client wrote.
     struct Scripted {
@@ -959,6 +1029,66 @@ mod tests {
         assert!(written.contains("A2 UID STORE 4 +FLAGS.SILENT (\\Seen)"));
         assert!(written.contains("A3 UID MOVE 4 \"Trash\""));
         assert!(written.contains("A4 APPEND \"Sent Items\" (\\Seen) {"));
+    }
+
+    /// A server from before MOVE and UIDPLUS, and one with UIDPLUS alone.
+    const OLD: &str = "* OK ready\r\n* CAPABILITY IMAP4rev1\r\nA1 OK done\r\n";
+    const PLUS: &str = "* OK ready\r\n* CAPABILITY IMAP4rev1 UIDPLUS\r\nA1 OK done\r\n";
+
+    #[test]
+    fn an_old_server_keeps_the_moved_message_marked_and_expunges_nothing() {
+        let mut imap = session(&format!("{OLD}A2 OK copied\r\nA3 OK stored\r\nA4 OK\r\n"));
+        imap.move_to(4, "Trash").unwrap();
+        let written = sent(&imap);
+        assert!(written.contains("A2 UID COPY 4 \"Trash\""), "{written}");
+        assert!(written.contains("A3 UID STORE 4 +FLAGS.SILENT (\\Deleted)"));
+        assert!(!written.contains("EXPUNGE"), "{written}");
+    }
+
+    #[test]
+    fn a_refused_uid_expunge_is_not_made_a_bare_one() {
+        let mut imap = session(&format!(
+            "{PLUS}A2 OK [COPYUID 77 4 12] copied\r\nA3 OK stored\r\nA4 NO not now\r\nA5 OK expunged\r\n"
+        ));
+        // Copied and marked is moved: an error here would have a second try copy it again.
+        assert_eq!(imap.move_with_uid(4, "Trash"), Ok(Some((77, 12))));
+        let written = sent(&imap);
+        assert!(written.contains("A4 UID EXPUNGE 4\r\n"), "{written}");
+        assert!(!written.contains("A5"), "{written}");
+    }
+
+    #[test]
+    fn a_move_says_where_the_message_went() {
+        // After MOVE it is commonly said in a reply of its own; after COPY, in the tagged answer.
+        let mut moved = session(&format!(
+            "{OPEN}* OK [COPYUID 77 4 12] moved\r\n* 3 EXPUNGE\r\nA2 OK done\r\n"
+        ));
+        assert_eq!(moved.move_with_uid(4, "Trash"), Ok(Some((77, 12))));
+        let mut copied = session(&format!(
+            "{PLUS}A2 OK [COPYUID 77 4 13] copied\r\nA3 OK stored\r\nA4 OK gone\r\n"
+        ));
+        assert_eq!(copied.move_with_uid(4, "Trash"), Ok(Some((77, 13))));
+        // Nothing said, another message named, or several: not known.
+        for said in ["", " [COPYUID 77 9 12]", " [COPYUID 77 4:5 12:13]"] {
+            let mut imap = session(&format!("{OPEN}A2 OK{said} done\r\n"));
+            assert_eq!(imap.move_with_uid(4, "Trash"), Ok(None), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_message_id_is_searched_for_as_one_string() {
+        let mut imap = session(&format!("{OPEN}* SEARCH 12\r\nA2 OK searched\r\n"));
+        assert_eq!(imap.find_message_id("<a\"b@x>\r\nA9 NOOP"), Ok(vec![12]));
+        let written = sent(&imap);
+        assert!(
+            written
+                .contains("A2 UID SEARCH UNDELETED HEADER Message-ID \"<a\\\"b@x>  A9 NOOP\"\r\n"),
+            "{written}"
+        );
+        // An ID that can't go in a quoted string matches nothing, and nothing is asked.
+        assert_eq!(imap.find_message_id("<é@x>"), Ok(Vec::new()));
+        assert_eq!(imap.find_message_id(""), Ok(Vec::new()));
+        assert_eq!(sent(&imap), written);
     }
 
     #[test]

@@ -1,0 +1,84 @@
+/* The unsent drafts. Frost and Linen both, tokens only. */
+
+window.mail .messages row.draft {
+  min-height: 58px;
+  padding: 0 10px;
+}
+
+window.mail.frost .messages row.draft {
+  border-radius: 6px;
+}
+
+window.mail .messages row.draft .subject {
+  color: @text2;
+}
+
+window.mail .messages row.draft:selected .subject {
+  color: inherit;
+}
+
+window.mail .reader .drafts-page {
+  padding: 24px;
+}
+
+window.mail .reader .drafts-page label.title {
+  font-size: 26px;
+  font-weight: 700;
+  color: @heading;
+}
+
+window.mail .reader .drafts-page label.line {
+  font-size: 14px;
+  color: @text;
+}
+
+window.mail .reader .drafts-page label.kept {
+  font-size: 11px;
+  font-weight: 500;
+  color: @text;
+}
+
+/* Paper, in the light look and at night, lying a little askew. */
+window.mail .reader .drafts-page button.sheet {
+  padding: 24px 20px;
+  border: none;
+  border-radius: 6px;
+  background-color: @paper;
+  background-image: none;
+  color: @paper_ink;
+  box-shadow: 0 10px 24px alpha(@shadow, 0.2);
+}
+
+window.mail .reader .drafts-page button.sheet:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: 2px;
+}
+
+window.mail .reader .drafts-page button.sheet.left {
+  transform: rotate(-1.5deg);
+}
+
+window.mail .reader .drafts-page button.sheet.right {
+  transform: rotate(1.5deg);
+}
+
+window.mail .reader .drafts-page button.sheet label.to,
+window.mail .reader .drafts-page button.sheet label.file {
+  font-size: 11px;
+  font-weight: 500;
+}
+
+window.mail .reader .drafts-page button.sheet label.to {
+  color: @paper_ink2;
+}
+
+window.mail .reader .drafts-page button.sheet label.subject {
+  font-size: 15px;
+  font-weight: 600;
+  color: @paper_ink;
+}
+
+window.mail .reader .drafts-page button.sheet label.body {
+  font-size: 14px;
+  font-weight: 400;
+}

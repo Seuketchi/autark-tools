@@ -19,7 +19,6 @@ window.mail:not(.frost) .messages list {
 }
 
 window.mail:not(.frost) .sidebar row {
-  padding: 5px 10px;
   border-radius: 8px;
   margin: 0 6px;
 }
@@ -32,9 +31,7 @@ window.mail:not(.frost) .messages row:selected {
 
 window.mail:not(.frost) .sidebar .account {
   color: @text3;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 12px 16px 2px;
+  margin-left: 8px;
 }
 
 window.mail:not(.frost) .messages {
@@ -82,10 +79,6 @@ window.mail:not(.frost) .reader .meta {
   font-size: 12px;
 }
 
-window.mail:not(.frost) .messages entry.app-search {
-  margin: 8px 8px 4px;
-}
-
 window.mail:not(.frost) .messages .load-older {
   color: @accent_text;
   font-weight: 500;
@@ -107,10 +100,6 @@ window.mail:not(.frost) .app-empty image {
   opacity: 0.7;
 }
 
-window.mail:not(.frost) .status-actions {
-  padding: 0 12px 10px;
-}
-
 window.mail:not(.frost) .reader .empty {
   color: @text3;
 }
@@ -121,13 +110,13 @@ window.mail:not(.frost) .reader textview {
   font-size: 14px;
 }
 
-window:not(.frost) .status {
+window.compose:not(.frost) .status {
   color: @text3;
   font-size: 12px;
   padding: 4px 12px 8px;
 }
 
-window:not(.frost) .status.error {
+window.compose:not(.frost) .status.error {
   color: @danger;
 }
 
@@ -164,10 +153,6 @@ window.mail.frost,
 window.compose.frost {
   font-family: "Geist", "Inter", sans-serif;
   font-size: 13px;
-}
-
-window.mail.frost .sidebar {
-  padding: var(--space-2);
 }
 
 window.mail.frost .sidebar row.heading,
@@ -207,18 +192,10 @@ window.mail.frost .messages row:not(:selected) .date {
   color: @text3;
 }
 
-window.mail.frost .messages entry.app-search {
-  margin: var(--space-2) var(--space-2) var(--space-1);
-}
-
 window.mail.frost .messages .load-older {
   color: @text2;
   font-weight: 600;
   padding: var(--space-2) 0;
-}
-
-window.mail.frost .status-actions {
-  padding: 0 var(--space-3) var(--space-2);
 }
 
 window.mail.frost .reader {
@@ -242,13 +219,12 @@ window.mail.frost .reader textview {
   font-size: 13px;
 }
 
-window.mail.frost .status {
+window.compose.frost .status {
   padding: var(--space-2) var(--space-3);
   font-size: 11px;
   color: @text3;
 }
 
-window.mail.frost .status.error,
 window.compose.frost .status.error {
   color: @danger;
 }
@@ -260,13 +236,8 @@ window.compose.frost .field-label {
   color: @text2;
 }
 
-/* One pane: the header and the folders on the window's glass, the list and the message on one sheet; compose's fields
-   are on a sheet of their own. What stays on the glass is written in the main ink; an error keeps its red on a solid
-   fill. */
-
-window.mail.frost.app-pane .app-sheet {
-  margin: 0 var(--space-2) var(--space-2) 0;
-}
+/* One pane: the toolbar, the folders and the status on the window's glass, the list and the message on one sheet (see
+   css/frame.css); compose's fields are on a sheet of their own. */
 
 window.mail.frost.app-pane .app-content {
   background: none;
@@ -274,17 +245,6 @@ window.mail.frost.app-pane .app-content {
 
 window.compose.frost.app-pane .app-sheet {
   margin: 0 var(--space-2) var(--space-2);
-}
-
-window.mail.frost.app-pane .sidebar .status {
-  color: @text;
-}
-
-window.mail.frost.app-pane .sidebar .status.error {
-  margin: 0 0 var(--space-2);
-  border-radius: var(--radius-control);
-  background-color: @surface;
-  color: @danger;
 }
 
 /* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset

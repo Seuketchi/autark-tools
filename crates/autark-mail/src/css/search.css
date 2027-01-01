@@ -1,0 +1,51 @@
+/* Search. Frost and Linen both, tokens only. */
+
+window.mail .reader .search-page {
+  padding: 24px;
+}
+
+window.mail .reader .search-page label.title {
+  font-size: 26px;
+  font-weight: 700;
+  color: @heading;
+}
+
+window.mail .reader .search-page label.line {
+  font-size: 14px;
+  color: @text;
+}
+
+window.mail .reader .search-pages label.name {
+  font-size: 13px;
+  font-weight: 500;
+  color: @text;
+}
+
+window.mail .reader .search-pages button.letter label.subject {
+  font-size: 13px;
+}
+
+window.mail .reader .search-pages button.letter label.when {
+  font-size: 11px;
+}
+
+/* The glass: the accent's while looking, a quiet disc when nothing matched. */
+window.mail .reader .search-pages .glass {
+  border-radius: 999px;
+  background-color: @control;
+}
+
+window.mail .reader .search-pages .glass.looking {
+  background-color: @accent;
+}
+
+window.mail .reader .search-pages label.answer {
+  font-size: 14px;
+  font-weight: 500;
+  color: @text;
+}
+
+window.mail .reader .search-pages label.detail {
+  font-size: 13px;
+  color: @text2;
+}

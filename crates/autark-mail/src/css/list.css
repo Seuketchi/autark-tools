@@ -1,0 +1,131 @@
+/* The message list and its states. Frost and Linen both, tokens only. */
+
+window.mail .messages list.app-list {
+  padding-top: 6px;
+}
+
+/* A day's heading stands over its rows, lined up with their faces. */
+window.mail .messages .day {
+  min-height: 26px;
+  padding: 0 18px;
+  font-size: 12px;
+  font-weight: 600;
+  color: @text2;
+}
+
+window.mail .messages row.message {
+  min-height: 58px;
+  padding: 0 10px;
+}
+
+window.mail.frost .messages row.message {
+  border-radius: 6px;
+}
+
+window.mail .messages row.message .date {
+  font-size: 11px;
+}
+
+window.mail .messages row.message:not(:selected) .date {
+  color: @text2;
+}
+
+window.mail .messages row.message .subject {
+  color: @text2;
+}
+
+window.mail .messages row.message.unread .from {
+  font-weight: 600;
+}
+
+window.mail .messages row.message.unread .subject {
+  font-weight: 500;
+  color: @text;
+}
+
+/* On the selected row the words take the row's ink. It stays after the unread subject's colour. */
+window.mail .messages row.message:selected .subject {
+  color: inherit;
+}
+
+window.mail .messages .face {
+  border-radius: 9999px;
+}
+
+window.mail .messages .dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 9999px;
+  background-color: @accent;
+}
+
+/* Frost fills the selected row with the accent: the face is ringed and the dot takes the ink that reads there. */
+window.mail.frost .messages row.message:selected .face {
+  box-shadow: 0 0 0 2px @on_accent;
+}
+
+window.mail.frost .messages row.message:selected .dot {
+  background-color: @on_accent;
+}
+
+window.mail.frost .messages row.message:selected:backdrop .dot {
+  background-color: @accent;
+}
+
+/* Lines that are no message: the shapes of those on their way, the empty and the failed folder, and the last line. */
+window.mail .messages row.state,
+window.mail .messages row.older {
+  margin: 0;
+  padding: 0;
+}
+
+window.mail .messages row.state {
+  border: none;
+}
+
+window.mail .messages row.state:hover,
+window.mail .messages row.older:hover {
+  background: none;
+}
+
+window.mail .messages .shape {
+  border-radius: 4px;
+  background-color: @control;
+}
+
+window.mail .messages .shape.round {
+  border-radius: 9999px;
+}
+
+window.mail .reader .folder-failed label.why,
+window.mail .messages .state .why {
+  font-size: 14px;
+  font-weight: 500;
+  color: @text;
+}
+
+window.mail .reader .folder-failed label.hint,
+window.mail .messages .state .hint {
+  font-size: 13px;
+  color: @text2;
+}
+
+window.mail .messages row.older .load-older {
+  min-height: 30px;
+  margin: 7px 0;
+  padding: 0 12px;
+  border-radius: 6px;
+  background-color: @control;
+  color: @text;
+  font-weight: 500;
+}
+
+window.mail .messages row.older:hover .load-older {
+  background-color: @control_hover;
+  text-decoration: none;
+}
+
+window.mail .messages row.older .load-older.busy {
+  background-color: @control;
+  opacity: 0.6;
+}

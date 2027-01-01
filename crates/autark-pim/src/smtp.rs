@@ -8,6 +8,11 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::tls::{self, Io};
 
+/// What a send says when the connection broke after the message was handed over: the server may have it, and may
+/// be sending it, so it is not to be sent again without a look.
+pub const MAY_HAVE_GONE: &str =
+    "the connection broke after the message was handed over, so it may have gone";
+
 /// How to sign in.
 #[derive(Clone, Debug)]
 pub enum Login {
@@ -90,14 +95,34 @@ fn session_after_greeting<S: Io>(
         )?;
     }
     command(&mut stream, "DATA", 354)?;
+    // Until the closing dot goes the server has nothing to deliver.
     stream
         .write_all(dot_stuffed(message).as_bytes())
-        .and_then(|()| stream.write_all(b"\r\n.\r\n"))
-        .and_then(|()| stream.flush())
         .map_err(|err| format!("sending the message: {err}"))?;
-    expect(&mut stream, 250)?;
+    end_message(&mut stream)?;
     let _ = command(&mut stream, "QUIT", 221);
     Ok(())
+}
+
+/// Sends the closing dot and reads the answer. From here on only a plain no says the message has not gone.
+fn end_message<S: Read + Write>(stream: &mut S) -> Result<(), String> {
+    let unsure = |why: String| format!("{MAY_HAVE_GONE} ({why})");
+    stream
+        .write_all(b"\r\n.\r\n")
+        .and_then(|()| stream.flush())
+        .map_err(|err| unsure(format!("sending the message: {err}")))?;
+    let Err(why) = expect(stream, 250) else {
+        return Ok(());
+    };
+    let code = why
+        .strip_prefix("the server said: ")
+        .and_then(|said| said.get(..3))
+        .and_then(|code| code.parse::<u16>().ok());
+    match code {
+        Some(200..300) => Ok(()),
+        Some(400..600) => Err(why),
+        _ => Err(unsure(why)),
+    }
 }
 
 /// An address with nothing in it that could add commands.
@@ -262,6 +287,83 @@ mod tests {
                 .unwrap()
                 .contains("AUTH XOAUTH2 ")
         );
+    }
+
+    /// A whole session up to the message's data, then `after`.
+    fn send_then(after: &str) -> Result<(), String> {
+        let stream = server(&format!(
+            "250 ok\r\n235 ok\r\n250 ok\r\n250 ok\r\n354 go\r\n{after}"
+        ));
+        let login = Login::Password {
+            user: "ada".into(),
+            password: "pw".into(),
+        };
+        session_after_greeting(stream, &login, "a@x.org", &["b@x.org".into()], "hello")
+    }
+
+    #[test]
+    fn a_connection_lost_after_the_message_was_handed_over_may_have_sent_it() {
+        // Hung up, hung up mid-answer, and an answer that says neither yes nor no.
+        for after in ["", "25", "what?\r\n"] {
+            let why = send_then(after).unwrap_err();
+            assert!(why.contains("may have gone"), "{after:?}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_message_the_server_turns_down_has_not_gone() {
+        for after in ["452 4.3.1 no room\r\n", "554 5.7.1 spam\r\n"] {
+            let why = send_then(after).unwrap_err();
+            assert!(!why.contains("may have gone"), "{why}");
+            assert!(why.contains(&after[..3]), "{why}");
+        }
+        // Any yes is a yes.
+        assert_eq!(send_then("251 will forward\r\n221 bye\r\n"), Ok(()));
+    }
+
+    #[test]
+    fn a_connection_lost_before_the_message_has_sent_nothing() {
+        let stream = server("250 ok\r\n235 ok\r\n250 ok\r\n");
+        let login = Login::Password {
+            user: "ada".into(),
+            password: "pw".into(),
+        };
+        let why = session_after_greeting(stream, &login, "a@x.org", &["b@x.org".into()], "x")
+            .unwrap_err();
+        assert!(!why.contains("may have gone"), "{why}");
+    }
+
+    /// Takes everything until the closing dot, which it can't.
+    struct NoEnd(Scripted);
+
+    impl Read for NoEnd {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for NoEnd {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.starts_with(b"\r\n.\r\n") {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_write_that_breaks_at_the_end_of_the_message_may_have_sent_it() {
+        let stream = NoEnd(server("250 ok\r\n235 ok\r\n250 ok\r\n250 ok\r\n354 go\r\n"));
+        let login = Login::Password {
+            user: "ada".into(),
+            password: "pw".into(),
+        };
+        let why = session_after_greeting(stream, &login, "a@x.org", &["b@x.org".into()], "x")
+            .unwrap_err();
+        assert!(why.contains("may have gone"), "{why}");
     }
 
     #[test]

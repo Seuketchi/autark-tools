@@ -1,0 +1,59 @@
+/* The pages for accounts, offline and the keyring. Frost and Linen both, tokens only. */
+
+window.mail .reader .states-page {
+  padding: 24px;
+}
+
+window.mail .reader .states-page label.title {
+  font-size: 26px;
+  font-weight: 700;
+  color: @heading;
+}
+
+window.mail .reader .states label.caption {
+  font-size: 14px;
+  color: @text;
+}
+
+window.mail .reader .states-page .badge {
+  border: 2px solid @surface;
+  border-radius: 999px;
+  background-color: @surface;
+}
+
+window.mail .reader .states-page .badge.danger {
+  background-color: @danger;
+}
+
+/* What is wrong beside the list, and the button for it. */
+window.mail .reader .notice {
+  padding: 16px;
+  border: 1px solid @border;
+  border-radius: 12px;
+  background-color: @surface;
+}
+
+window.mail .reader .notice label.notice-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+window.mail .reader .notice.warn label.notice-title {
+  color: mix(@warning, @text, 0.35);
+}
+
+window.mail .reader .notice.danger label.notice-title {
+  color: @danger;
+}
+
+window.mail .reader .notice label.notice-detail {
+  font-size: 13px;
+  color: @text2;
+}
+
+/* Why an account's mail can't be had, under its name. */
+window.mail .sidebar label.shut {
+  padding: 0 8px;
+  font-size: 12px;
+  color: @text2;
+}

@@ -1,0 +1,77 @@
+/* Search. Frost and Linen both, tokens only. */
+
+window.contacts .search-picture {
+  border: 1px solid @border;
+  border-radius: 12px;
+}
+
+window.contacts .search-title {
+  font-size: 20px;
+  font-weight: 600;
+  color: @text;
+}
+
+window.contacts .search-halo {
+  border-radius: 9999px;
+  background-color: alpha(@sys_blue, 0.14);
+}
+
+window.contacts button.search-face {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 9999px;
+  background: none;
+  box-shadow: 0 0 0 2px @bubble_line;
+}
+
+window.contacts button.search-face:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: 3px;
+}
+
+window.contacts .search-name {
+  padding: 1px 8px;
+  border-radius: 9999px;
+  background-color: @bubble;
+  color: @text;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window.contacts .search-found {
+  color: @text;
+  font-size: 12px;
+}
+
+window.contacts .search-found.one {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+/* The words stand a little under the middle of the picture. */
+window.contacts .search-nobody {
+  padding-top: 16px;
+}
+
+window.contacts .search-searched {
+  color: @text;
+}
+
+window.contacts .search-actions {
+  margin-top: 10px;
+}
+
+window.contacts .search-picture .search-actions button.glass {
+  border: 1px solid @bubble_line;
+  background-image: none;
+  background-color: @bubble;
+  color: @text;
+}
+
+/* The one Enter opens. */
+window.contacts row.opens {
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 2px @accent;
+}

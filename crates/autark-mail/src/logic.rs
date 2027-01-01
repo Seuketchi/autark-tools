@@ -1,9 +1,11 @@
 //! What the mail app shows and writes, worked out from messages: folder order, dates, replies and quoted text,
 //! and plain text from HTML mail. Nothing here touches the network or a window.
 
+use std::cmp::Reverse;
+
 use autark_pim::imap::{Folder, Summary};
 use autark_pim::mime::{Address, Message};
-use chrono::{DateTime, Datelike, Local, NaiveDate};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate};
 
 /// How a send went, once the message has gone: a copy that could not be filed in Sent is a note, not a failure.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +41,18 @@ pub struct Row {
     pub summary: Summary,
 }
 
+/// One Inbox in the list of all of them: what of it has been fetched, newest (highest number) first.
+struct Inbox {
+    account: usize,
+    folder: String,
+    summaries: Vec<Summary>,
+    more: bool,
+    /// Whether it has answered at all, with its mail or an error.
+    answered: bool,
+    /// Why it was not reached last time it was asked.
+    failure: Option<String>,
+}
+
 /// The open folder and its list, and which answers from the servers are still wanted. A folder's list and an
 /// open message are counted apart: opening a message while the list loads no longer throws the list away, and
 /// opening another folder drops a message still on its way from the last one.
@@ -55,18 +69,15 @@ pub struct Listing {
     /// Whether the list for this folder and search could not be fetched: nothing is listed, and the same search
     /// is not "already done".
     failed: bool,
+    /// The Inboxes listed together (none while one folder is open); `rows` is put together from them.
+    inboxes: Vec<Inbox>,
 }
 
 impl Listing {
     /// Opens a folder: the old list goes at once (it belongs to the old folder), and the ticket its list must bring.
     pub fn open_folder(&mut self, account: usize, folder: &str) -> u32 {
+        self.close();
         self.open = Some((account, folder.to_owned()));
-        self.rows.clear();
-        self.query.clear();
-        self.more = false;
-        self.failed = false;
-        self.folder_loads += 1;
-        self.message_loads += 1;
         self.folder_loads
     }
 
@@ -77,6 +88,7 @@ impl Listing {
         self.query.clear();
         self.more = false;
         self.failed = false;
+        self.inboxes.clear();
         self.folder_loads += 1;
         self.message_loads += 1;
     }
@@ -138,49 +150,230 @@ impl Listing {
         let (account, folder) = self.open.clone()?;
         // A list that could not be fetched is mended by this one, even when it is as empty as that was.
         let was_failed = std::mem::take(&mut self.failed);
-        let fresh = page.summaries;
-        // A page that is not the whole folder reaches down to its last message; what is listed below is kept.
-        let edge = if page.more {
-            fresh.last().map(|summary| summary.uid)
-        } else {
-            None
-        };
-        let below = |row: &Row| edge.is_some_and(|edge| row.summary.uid < edge);
-        let top: Vec<&Row> = self.rows.iter().filter(|row| !below(row)).collect();
-        // The older lines are only kept when the page reaches down to the lines listed; if it does not (so many
-        // came that there is a gap), they are not next to it and the list starts again from the page.
-        let kept: Vec<Row> = if top.is_empty() {
-            Vec::new()
-        } else {
-            self.rows.iter().filter(|row| below(row)).cloned().collect()
-        };
-        let more = if kept.is_empty() {
-            page.more
-        } else {
-            self.more
-        };
-        let same = top.len() == fresh.len()
-            && top.iter().zip(&fresh).all(|(old, new)| {
-                old.summary.uid == new.uid && old.summary.is_seen() == new.is_seen()
-            });
-        if same && more == self.more && !was_failed {
-            return None;
-        }
-        let arrived = fresh
-            .iter()
-            .filter(|new| top.iter().all(|old| old.summary.uid != new.uid))
-            .count();
-        self.rows = fresh
+        let listed: Vec<&Summary> = self.rows.iter().map(|row| &row.summary).collect();
+        let (summaries, more, arrived) = mend(&listed, self.more, page, was_failed)?;
+        self.rows = summaries
             .into_iter()
             .map(|summary| Row {
                 account,
                 folder: folder.clone(),
                 summary,
             })
-            .chain(kept)
             .collect();
         self.more = more;
         Some(arrived)
+    }
+
+    /// Starts the list of every Inbox together, `(account, folder)` each, and the ticket their pages must bring.
+    /// Rows are ordered by date. What is older than the oldest message fetched of an Inbox that holds more waits
+    /// until that Inbox's older page is in, so "Load older" only ever adds below what is listed.
+    pub fn open_all(&mut self, inboxes: &[(usize, String)]) -> u32 {
+        self.close();
+        self.inboxes = inboxes
+            .iter()
+            .map(|(account, folder)| Inbox {
+                account: *account,
+                folder: folder.clone(),
+                summaries: Vec::new(),
+                more: false,
+                answered: false,
+                failure: None,
+            })
+            .collect();
+        self.folder_loads
+    }
+
+    pub fn all_open(&self) -> bool {
+        !self.inboxes.is_empty()
+    }
+
+    /// The Inbox of `account`, if the answer's ticket is still the latest.
+    fn inbox(&mut self, ticket: u32, account: usize) -> Option<&mut Inbox> {
+        let wanted = ticket == self.folder_loads;
+        self.inboxes
+            .iter_mut()
+            .find(|inbox| wanted && inbox.account == account)
+    }
+
+    /// Takes an Inbox's first page, or why there is none; false if the answer is stale and was dropped.
+    pub fn fill_inbox(&mut self, ticket: u32, account: usize, page: Result<Page, String>) -> bool {
+        let Some(inbox) = self.inbox(ticket, account) else {
+            return false;
+        };
+        inbox.answered = true;
+        match page {
+            Ok(page) => {
+                inbox.summaries = page.summaries;
+                inbox.more = page.more;
+                inbox.failure = None;
+            }
+            Err(why) => inbox.failure = Some(why),
+        }
+        self.merge();
+        true
+    }
+
+    /// `refresh` for one Inbox of them all: what is listed of it stays when it can't be reached. `None` when
+    /// nothing changed, else how many messages are new.
+    pub fn refresh_inbox(
+        &mut self,
+        ticket: u32,
+        account: usize,
+        page: Result<Page, String>,
+    ) -> Option<usize> {
+        let inbox = self.inbox(ticket, account)?;
+        let first = !std::mem::replace(&mut inbox.answered, true);
+        let arrived = match page {
+            Ok(page) => {
+                let was_failed = inbox.failure.take().is_some();
+                let listed: Vec<&Summary> = inbox.summaries.iter().collect();
+                let (summaries, more, arrived) =
+                    mend(&listed, inbox.more, page, was_failed || first)?;
+                inbox.summaries = summaries;
+                inbox.more = more;
+                arrived
+            }
+            Err(why) => {
+                if inbox.failure.replace(why).is_some() {
+                    return None;
+                }
+                0
+            }
+        };
+        self.merge();
+        Some(arrived)
+    }
+
+    /// What "Load older" asks for: each Inbox that holds more, or was not reached, with the number its next page
+    /// is below (`None` for its first page).
+    pub fn older(&self) -> Vec<(usize, String, Option<u32>)> {
+        self.inboxes
+            .iter()
+            .filter(|inbox| inbox.more || inbox.failure.is_some())
+            .map(|inbox| {
+                let below = inbox.summaries.last().map(|summary| summary.uid);
+                (inbox.account, inbox.folder.clone(), below)
+            })
+            .collect()
+    }
+
+    /// Takes one Inbox's page below `below`, as `older` asked for it; false if the answer is stale (another list
+    /// was opened, or this page is in already) and was dropped.
+    pub fn extend_inbox(
+        &mut self,
+        ticket: u32,
+        account: usize,
+        below: Option<u32>,
+        page: Result<Page, String>,
+    ) -> bool {
+        let Some(inbox) = self.inbox(ticket, account) else {
+            return false;
+        };
+        if inbox.summaries.last().map(|summary| summary.uid) != below {
+            return false;
+        }
+        inbox.answered = true;
+        match page {
+            Ok(page) => {
+                inbox.summaries.extend(
+                    page.summaries
+                        .into_iter()
+                        .filter(|summary| below.is_none_or(|below| summary.uid < below)),
+                );
+                inbox.more = page.more;
+                inbox.failure = None;
+            }
+            Err(why) => inbox.failure = Some(why),
+        }
+        self.merge();
+        true
+    }
+
+    /// Puts `rows` together from the Inboxes: by date, from the newest down to where one of them has older
+    /// messages still to be fetched.
+    fn merge(&mut self) {
+        let mut edge = i64::MIN;
+        let mut dated = Vec::new();
+        for inbox in &self.inboxes {
+            // A message whose date can't be read goes with the newer one before it in its folder.
+            let mut date = i64::MAX;
+            // How far back the page reaches: its oldest date, which need not be its last message's, as a date is
+            // the sender's to write.
+            let mut oldest = i64::MAX;
+            for summary in &inbox.summaries {
+                date = parse_date(&summary.date).map_or(date, |moment| moment.timestamp());
+                oldest = oldest.min(date);
+                dated.push((date, inbox.account, &inbox.folder, summary));
+            }
+            // One that was not reached holds nobody else back.
+            if inbox.more && inbox.failure.is_none() && !inbox.summaries.is_empty() {
+                edge = edge.max(oldest);
+            }
+        }
+        dated.retain(|(date, ..)| *date >= edge);
+        dated.sort_by_key(|(date, account, _, summary)| {
+            (Reverse(*date), *account, Reverse(summary.uid))
+        });
+        self.rows = dated
+            .into_iter()
+            .map(|(_, account, folder, summary)| Row {
+                account,
+                folder: folder.clone(),
+                summary: summary.clone(),
+            })
+            .collect();
+        self.more = self.inboxes.iter().any(|inbox| inbox.more);
+        self.failed = self.inboxes.iter().all(|inbox| inbox.failure.is_some());
+    }
+
+    /// Whether an Inbox of them all has yet to answer.
+    pub fn waiting(&self) -> bool {
+        self.inboxes.iter().any(|inbox| !inbox.answered)
+    }
+
+    /// The accounts of the Inboxes that were not reached, and why.
+    pub fn failures(&self) -> Vec<(usize, &str)> {
+        self.inboxes
+            .iter()
+            .filter_map(|inbox| Some((inbox.account, inbox.failure.as_deref()?)))
+            .collect()
+    }
+
+    /// Where the message is in the list.
+    pub fn position(&self, account: usize, folder: &str, uid: u32) -> Option<usize> {
+        self.rows.iter().position(|row| {
+            row.account == account && row.folder == folder && row.summary.uid == uid
+        })
+    }
+
+    /// The status line for the list of all Inboxes; `names` are the accounts', by their number. A search is never
+    /// said to match nothing while an account has not been searched.
+    pub fn all_count_line(&self, names: &[String]) -> String {
+        let searching = !self.query.trim().is_empty();
+        if self.rows.is_empty() && self.waiting() {
+            let doing = if searching {
+                "Searching…"
+            } else {
+                "Loading…"
+            };
+            return doing.to_owned();
+        }
+        let unreached: Vec<&str> = self
+            .failures()
+            .into_iter()
+            .filter_map(|(account, _)| names.get(account).map(String::as_str))
+            .collect();
+        let shown = self.rows.len();
+        if unreached.is_empty() {
+            return count_line(shown, self.more, &self.query);
+        }
+        let verb = if searching { "search" } else { "reach" };
+        let missed = format!("Couldn't {verb} {}", unreached.join(" and "));
+        if shown == 0 {
+            missed
+        } else {
+            format!("{}. {missed}", count_line(shown, self.more, &self.query))
+        }
     }
 
     /// Which folder is open, and the number of the list it is: an answer for another is stale.
@@ -194,9 +387,11 @@ impl Listing {
         self.folder_loads
     }
 
-    /// The number of the oldest message listed: the next page is the ones below it.
+    /// The number of the oldest message listed: the next page is the ones below it. None for the list of all
+    /// Inboxes, which has a number for each (`older`).
     pub fn oldest(&self) -> Option<u32> {
-        self.rows.last().map(|row| row.summary.uid)
+        let last = self.rows.last().filter(|_| !self.all_open());
+        last.map(|row| row.summary.uid)
     }
 
     /// Whether older messages than those listed can be loaded.
@@ -227,7 +422,7 @@ impl Listing {
 
     /// Whether the list on show is the answer to `query`: a search that failed is not an answer to anything.
     pub fn shows(&self, query: &str) -> bool {
-        !self.failed && self.query == query
+        !self.failed && self.failures().is_empty() && self.query == query
     }
 
     /// The row at `index` to open, with the ticket its message must bring; none while the folder loads.
@@ -258,17 +453,82 @@ impl Listing {
         &self.rows
     }
 
+    /// Takes a message that has gone from its folder out of what is listed of it; false if it wasn't listed.
+    pub fn remove(&mut self, account: usize, folder: &str, uid: u32) -> bool {
+        // Of all Inboxes, its own keeps the pages the list is put together from.
+        let inboxes = (self.inboxes.iter_mut())
+            .filter(|inbox| inbox.account == account && inbox.folder == folder);
+        for inbox in inboxes {
+            inbox.summaries.retain(|summary| summary.uid != uid);
+        }
+        // The list is not put together again here: that could hide older lines of another account.
+        let listed = self.position(account, folder, uid);
+        if let Some(index) = listed {
+            self.rows.remove(index);
+        }
+        listed.is_some()
+    }
+
     /// Marks a message read in the list, if it is listed; its line, to draw it read.
     pub fn mark_seen(&mut self, account: usize, folder: &str, uid: u32) -> Option<usize> {
-        let index = self.rows.iter().position(|row| {
-            row.account == account && row.folder == folder && row.summary.uid == uid
-        })?;
-        let summary = &mut self.rows[index].summary;
-        if !summary.is_seen() {
-            summary.flags.push("\\Seen".to_owned());
+        let index = self.position(account, folder, uid)?;
+        let kept = self
+            .inboxes
+            .iter_mut()
+            .filter(|inbox| inbox.account == account && inbox.folder == folder)
+            .flat_map(|inbox| &mut inbox.summaries)
+            .filter(|summary| summary.uid == uid);
+        for summary in kept.chain([&mut self.rows[index].summary]) {
+            if !summary.is_seen() {
+                summary.flags.push("\\Seen".to_owned());
+            }
         }
         Some(index)
     }
+}
+
+/// A list's newest page asked for again, set against what is listed of the folder (both newest first): the folder's
+/// list now, whether older messages wait, and how many are new. `None` when nothing changed.
+fn mend(
+    listed: &[&Summary],
+    more: bool,
+    page: Page,
+    was_failed: bool,
+) -> Option<(Vec<Summary>, bool, usize)> {
+    let fresh = page.summaries;
+    // A page that is not the whole folder reaches down to its last message; what is listed below is kept.
+    let edge = if page.more {
+        fresh.last().map(|summary| summary.uid)
+    } else {
+        None
+    };
+    let below = |summary: &Summary| edge.is_some_and(|edge| summary.uid < edge);
+    let top: Vec<&&Summary> = listed.iter().filter(|summary| !below(summary)).collect();
+    // The older lines are only kept when the page reaches down to the lines listed; if it does not (so many
+    // came that there is a gap), they are not next to it and the list starts again from the page.
+    let kept: Vec<Summary> = if top.is_empty() {
+        Vec::new()
+    } else {
+        listed
+            .iter()
+            .filter(|summary| below(summary))
+            .map(|summary| (*summary).clone())
+            .collect()
+    };
+    let now_more = if kept.is_empty() { page.more } else { more };
+    let same = top.len() == fresh.len()
+        && top
+            .iter()
+            .zip(&fresh)
+            .all(|(old, new)| old.uid == new.uid && old.is_seen() == new.is_seen());
+    if same && now_more == more && !was_failed {
+        return None;
+    }
+    let arrived = fresh
+        .iter()
+        .filter(|new| top.iter().all(|old| old.uid != new.uid))
+        .count();
+    Some((fresh.into_iter().chain(kept).collect(), now_more, arrived))
 }
 
 /// One page of a folder's (or a search's) messages, newest first, and whether older ones are left.
@@ -331,9 +591,96 @@ pub fn size_text(bytes: usize) -> String {
     }
 }
 
+/// How the backend starts the error for a server it couldn't connect to.
+pub const CANT_REACH: &str = "can't reach the server: ";
+
+/// What kind of thing went wrong, told from an error's text (which is kept, for who wants it): each kind has its
+/// own thing to do about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    Offline,
+    SignInRefused,
+    KeyringLocked,
+    AccountsDown,
+    Other,
+}
+
+impl Trouble {
+    pub fn of(why: &str) -> Self {
+        let says = |marks: &[&str]| marks.iter().any(|mark| why.contains(mark));
+        // A sign-in token is fetched before the mail server is asked; with no network that is what fails.
+        let no_token =
+            says(&["https://"]) && says(&["/token: "]) && !says(&["the answer isn't JSON"]);
+        if autark_accounts::secrets::is_locked(why) {
+            Self::KeyringLocked
+        } else if says(&[
+            "ServiceUnknown",
+            "NameHasNoOwner",
+            "the accounts service",
+            "the session bus",
+        ]) {
+            Self::AccountsDown
+        } else if says(&[
+            "sign-in refused",
+            "the server said: 534",
+            "the server said: 535",
+        ]) {
+            Self::SignInRefused
+        } else if no_token
+            || says(&[
+                CANT_REACH,
+                "reading from the server",
+                "writing to the server",
+                "the server closed the connection",
+            ])
+        {
+            Self::Offline
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Whether a send failed in a way that leaves it unknown whether the message went: it must not be offered again
+/// as if it hadn't.
+pub fn may_have_gone(why: &str) -> bool {
+    why.contains(autark_pim::smtp::MAY_HAVE_GONE)
+}
+
+/// The most characters of a message's first words.
+const FIRST_WORDS: usize = 160;
+
+/// The first words of a message, on one line: without the greeting, quoted text and signature.
+pub fn first_words(message: &Message) -> String {
+    let text = body_text(message);
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .peekable();
+    // "Hi Alex," says nothing of the message, unless it is all there is.
+    let greeting = lines.next_if(|line| line.len() <= 40 && line.ends_with(','));
+    let greeting = greeting.filter(|_| lines.peek().is_none());
+    let words: Vec<&str> = greeting
+        .into_iter()
+        .chain(lines)
+        .take_while(|line| *line != "--")
+        .filter(|line| !line.starts_with('>') && !line.ends_with("wrote:"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let line = words.join(" ");
+    let mut short: String = line.chars().take(FIRST_WORDS).collect();
+    if short.len() < line.len() {
+        short.push('…');
+    }
+    short
+}
+
 /// An error from the backend in plain words, for a label that must stay small; the original goes in a tooltip.
 pub fn plain_error(why: &str) -> String {
-    if autark_accounts::secrets::is_locked(why) {
+    if may_have_gone(why) {
+        "It may have gone. Check before you send it again.".to_owned()
+    } else if autark_accounts::secrets::is_locked(why) {
         "The keyring is locked.".to_owned()
     } else if why.contains("ServiceUnknown") || why.contains("NameHasNoOwner") {
         "Accounts isn't running. Try again.".to_owned()
@@ -412,11 +759,17 @@ pub fn sent_of(folders: &[Folder]) -> Option<&Folder> {
         .or_else(|| folders.iter().find(|folder| rank(folder) == 2))
 }
 
+fn parse_date(header: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc2822(header.trim())
+        .or_else(|_| {
+            DateTime::parse_from_rfc2822(&header.replace(" (UTC)", "").replace(" (GMT)", ""))
+        })
+        .ok()
+}
+
 /// A message's date for a list: the time today, the day and month this year, else the full date.
 pub fn short_date(header: &str, today: NaiveDate, twelve: bool) -> String {
-    let Ok(moment) = DateTime::parse_from_rfc2822(header.trim()).or_else(|_| {
-        DateTime::parse_from_rfc2822(&header.replace(" (UTC)", "").replace(" (GMT)", ""))
-    }) else {
+    let Some(moment) = parse_date(header) else {
         return header.chars().take(16).collect();
     };
     let local = moment.with_timezone(&Local);
@@ -1090,7 +1443,8 @@ fn decode_entities(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(end) = rest.find(';').filter(|end| *end <= 8) else {
+        // No further: a mail of "&" with no ";" would have the whole rest of it searched at each one.
+        let Some(end) = rest.bytes().take(9).position(|byte| byte == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -1116,7 +1470,10 @@ fn decode_entities(text: &str) -> String {
         };
         match decoded {
             Some(c) => {
-                out.push(c);
+                // A NUL would end the text where it is shown.
+                if c != '\0' {
+                    out.push(c);
+                }
                 rest = &rest[end + 1..];
             }
             None => {
@@ -1127,11 +1484,6 @@ fn decode_entities(text: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// `a@x.org, "B C" <b@x.org>` as addresses; entries without an `@` are dropped.
-pub fn addresses(text: &str) -> Vec<Address> {
-    Address::parse_list(text)
 }
 
 /// A message ID for what we send, from a unique string and the sender's domain.
@@ -1811,6 +2163,15 @@ mod tests {
         let html = "<a href=\"https://x.org/1\">one</a> http://y.org/2 ".repeat(20_000);
         let body = quickly("many addresses", || html_body(&html));
         assert_eq!(body.links.len(), 40_000);
+        // Very many "&" that begin no entity.
+        let html = "&".repeat(1_000_000);
+        let body = quickly("a run of ampersands", || html_body(&html));
+        assert_eq!(body.text.len(), 1_000_000);
+    }
+
+    #[test]
+    fn an_entity_cannot_write_a_nul() {
+        assert_eq!(html_body("<p>hello&#0; wor&#x0;ld</p>").text, "hello world");
     }
 
     #[test]
@@ -1867,5 +2228,366 @@ mod tests {
                 .links
                 .is_empty()
         );
+    }
+
+    /// A message of 28 December 2026, at `hour`.
+    fn dated(uid: u32, hour: u32) -> Summary {
+        Summary {
+            uid,
+            subject: format!("{uid} at {hour}"),
+            date: format!("Mon, 28 Dec 2026 {hour:02}:00:00 +0000"),
+            ..Summary::default()
+        }
+    }
+
+    fn a_page(summaries: Vec<Summary>, more: bool) -> Page {
+        Page { summaries, more }
+    }
+
+    /// The list as (account, uid).
+    fn listed(listing: &Listing) -> Vec<(usize, u32)> {
+        listing
+            .rows()
+            .iter()
+            .map(|row| (row.account, row.summary.uid))
+            .collect()
+    }
+
+    fn inboxes() -> Vec<(usize, String)> {
+        vec![(0, "INBOX".to_owned()), (1, "INBOX".to_owned())]
+    }
+
+    fn names() -> Vec<String> {
+        vec!["Google".to_owned(), "Fastmail".to_owned()]
+    }
+
+    #[test]
+    fn a_message_dated_ahead_hides_no_others() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_all(&inboxes());
+        // Its date is the sender's to write, and it is the oldest of the page by number.
+        let ahead = Summary {
+            date: "Mon, 18 Jan 2038 03:14:07 +0000".to_owned(),
+            ..dated(7, 0)
+        };
+        let page = a_page(vec![dated(9, 9), dated(8, 8), ahead], true);
+        listing.fill_inbox(ticket, 0, Ok(page));
+        listing.fill_inbox(ticket, 1, Ok(a_page(vec![dated(3, 10)], false)));
+        assert_eq!(listed(&listing), vec![(0, 7), (1, 3), (0, 9), (0, 8)]);
+    }
+
+    #[test]
+    fn a_message_that_has_gone_leaves_a_folders_list() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_folder(0, "INBOX");
+        listing.fill_page(ticket, page(&[6, 7, 8], true));
+        // Another account's, another folder's and one that isn't listed are left alone.
+        assert!(!listing.remove(1, "INBOX", 7));
+        assert!(!listing.remove(0, "Archive", 7));
+        assert!(!listing.remove(0, "INBOX", 9));
+        assert_eq!(uids_of(&listing), vec![8, 7, 6]);
+        assert!(listing.remove(0, "INBOX", 6));
+        assert_eq!(uids_of(&listing), vec![8, 7]);
+        // The older ones still wait, below what is now the oldest.
+        assert!(listing.more());
+        assert_eq!(listing.oldest(), Some(7));
+        assert!(listing.extend(ticket, 7, page(&[4, 5], false)));
+        assert_eq!(uids_of(&listing), vec![8, 7, 5, 4]);
+    }
+
+    #[test]
+    fn a_message_that_has_gone_leaves_all_inboxes_and_stays_gone() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_all(&inboxes());
+        listing.fill_inbox(ticket, 0, Ok(a_page(vec![dated(5, 9), dated(4, 7)], false)));
+        listing.fill_inbox(ticket, 1, Ok(a_page(vec![dated(5, 8)], false)));
+        assert!(listing.remove(0, "INBOX", 5));
+        assert_eq!(listed(&listing), vec![(1, 5), (0, 4)]);
+        // Putting the list together again does not bring it back.
+        listing.fill_inbox(ticket, 1, Ok(a_page(vec![dated(5, 8)], false)));
+        assert_eq!(listed(&listing), vec![(1, 5), (0, 4)]);
+    }
+
+    #[test]
+    fn a_message_that_has_gone_hides_no_other_line() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_all(&inboxes());
+        // The first Inbox holds more: what is older than its 4 waits.
+        listing.fill_inbox(ticket, 0, Ok(a_page(vec![dated(5, 9), dated(4, 3)], true)));
+        listing.fill_inbox(ticket, 1, Ok(a_page(vec![dated(5, 8), dated(4, 4)], false)));
+        assert_eq!(listed(&listing), vec![(0, 5), (1, 5), (1, 4), (0, 4)]);
+        assert!(listing.remove(0, "INBOX", 4));
+        assert_eq!(listed(&listing), vec![(0, 5), (1, 5), (1, 4)]);
+        // The next older page of the first is asked below its oldest now.
+        assert_eq!(listing.older(), vec![(0, "INBOX".to_owned(), Some(5))]);
+    }
+
+    #[test]
+    fn two_accounts_with_the_same_number_are_two_messages() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_all(&inboxes());
+        assert!(listing.fill_inbox(ticket, 0, Ok(a_page(vec![dated(5, 9), dated(4, 7)], false))));
+        assert!(listing.fill_inbox(ticket, 1, Ok(a_page(vec![dated(5, 8)], false))));
+        assert_eq!(listed(&listing), vec![(0, 5), (1, 5), (0, 4)]);
+        assert_eq!(listing.position(1, "INBOX", 5), Some(1));
+        // Reading the second account's marks only that one, and it stays read when the list is put together again.
+        assert_eq!(listing.mark_seen(1, "INBOX", 5), Some(1));
+        let seen = |listing: &Listing| -> Vec<bool> {
+            listing
+                .rows()
+                .iter()
+                .map(|row| row.summary.is_seen())
+                .collect()
+        };
+        assert_eq!(seen(&listing), vec![false, true, false]);
+        // The first account's 5 is deleted elsewhere: the second's stays.
+        assert_eq!(
+            listing.refresh_inbox(ticket, 0, Ok(a_page(vec![dated(4, 7)], false))),
+            Some(0)
+        );
+        assert_eq!(listed(&listing), vec![(1, 5), (0, 4)]);
+        assert_eq!(seen(&listing), vec![true, false]);
+        assert_eq!(listing.pick(0).map(|(row, _)| row.account), Some(1));
+        // Another folder's answers are not this list's, and this list's are not another's.
+        listing.open_folder(0, "Archive");
+        assert!(!listing.fill_inbox(ticket, 0, Ok(a_page(vec![dated(9, 9)], false))));
+        assert!(!listing.all_open() && listing.rows().is_empty());
+    }
+
+    #[test]
+    fn load_older_lists_every_message_once() {
+        // (uid, hour), newest first: the second account's mail is older, and one of its dates runs out of order.
+        let servers: [Vec<(u32, u32)>; 2] = [
+            vec![(9, 23), (8, 22), (7, 21), (6, 12), (5, 6), (4, 1)],
+            vec![(9, 20), (6, 5), (5, 18), (3, 4), (2, 3)],
+        ];
+        let page = |account: usize, below: Option<u32>| {
+            let older: Vec<Summary> = servers[account]
+                .iter()
+                .filter(|(uid, _)| below.is_none_or(|below| *uid < below))
+                .map(|&(uid, hour)| dated(uid, hour))
+                .collect();
+            let more = older.len() > 2;
+            a_page(older.into_iter().take(2).collect(), more)
+        };
+        let mut listing = Listing::default();
+        let ticket = listing.open_all(&inboxes());
+        for account in 0..2 {
+            listing.fill_inbox(ticket, account, Ok(page(account, None)));
+        }
+        let mut before = listed(&listing);
+        let mut rounds = 0;
+        while listing.more() {
+            assert_eq!(listing.oldest(), None);
+            for (account, folder, below) in listing.older() {
+                assert_eq!(folder, "INBOX");
+                assert!(listing.extend_inbox(ticket, account, below, Ok(page(account, below))));
+                // The same answer a second time is stale.
+                assert!(!listing.extend_inbox(ticket, account, below, Ok(page(account, below))));
+            }
+            let now = listed(&listing);
+            assert!(now.len() >= before.len(), "{before:?} then {now:?}");
+            before = now;
+            rounds += 1;
+            assert!(rounds < 10);
+        }
+        let hours: Vec<String> = listing
+            .rows()
+            .iter()
+            .map(|r| r.summary.date.clone())
+            .collect();
+        assert_eq!(hours.len(), 11);
+        let mut unique = listed(&listing);
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 11);
+        let at: Vec<u32> = listing
+            .rows()
+            .iter()
+            .map(|row| hours_of(&row.summary))
+            .collect();
+        assert!(at.is_sorted_by(|a, b| a >= b), "{at:?}");
+    }
+
+    fn hours_of(summary: &Summary) -> u32 {
+        summary.date[17..19].parse().unwrap()
+    }
+
+    #[test]
+    fn what_is_older_than_a_page_not_yet_loaded_waits_for_it() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_all(&inboxes());
+        listing.fill_inbox(
+            ticket,
+            0,
+            Ok(a_page(vec![dated(9, 23), dated(8, 22)], true)),
+        );
+        listing.fill_inbox(
+            ticket,
+            1,
+            Ok(a_page(vec![dated(9, 23), dated(8, 1)], false)),
+        );
+        // 01:00 may have newer mail of the first account before it, which is not here yet.
+        assert_eq!(listed(&listing), vec![(0, 9), (1, 9), (0, 8)]);
+        assert!(listing.more());
+    }
+
+    #[test]
+    fn an_account_that_fails_is_named_and_the_others_are_shown() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_all(&inboxes());
+        listing.fill_inbox(ticket, 0, Ok(a_page(vec![dated(1, 9)], false)));
+        listing.fill_inbox(
+            ticket,
+            1,
+            Err("Fastmail: the server closed the connection".into()),
+        );
+        assert_eq!(listed(&listing), vec![(0, 1)]);
+        assert!(!listing.failed());
+        assert_eq!(
+            listing.failures(),
+            vec![(1, "Fastmail: the server closed the connection")]
+        );
+        assert_eq!(
+            listing.all_count_line(&names()),
+            "1 message. Couldn't reach Fastmail"
+        );
+        // It is asked again from the start, and answers.
+        assert!(listing.older().contains(&(1, "INBOX".to_owned(), None)));
+        assert!(listing.extend_inbox(ticket, 1, None, Ok(a_page(vec![dated(2, 10)], false))));
+        assert_eq!(listed(&listing), vec![(1, 2), (0, 1)]);
+        assert!(listing.failures().is_empty());
+        // Every account failing is the list failing.
+        let ticket = listing.open_all(&inboxes());
+        listing.fill_inbox(ticket, 0, Err("x".into()));
+        listing.fill_inbox(ticket, 1, Err("y".into()));
+        assert!(listing.failed());
+        assert_eq!(
+            listing.all_count_line(&names()),
+            "Couldn't reach Google and Fastmail"
+        );
+    }
+
+    #[test]
+    fn a_search_that_missed_an_account_is_never_no_matches() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_all(&inboxes());
+        listing.set_query("tide");
+        // Nobody has answered yet.
+        assert!(listing.waiting());
+        assert_eq!(listing.all_count_line(&names()), "Searching…");
+        listing.fill_inbox(ticket, 0, Ok(a_page(Vec::new(), false)));
+        assert_eq!(listing.all_count_line(&names()), "Searching…");
+        listing.fill_inbox(ticket, 1, Err("Fastmail: no".into()));
+        assert!(!listing.waiting());
+        assert_eq!(listing.all_count_line(&names()), "Couldn't search Fastmail");
+        assert!(!listing.shows("tide"));
+        assert_eq!(
+            listing.refresh_inbox(ticket, 1, Ok(a_page(Vec::new(), false))),
+            Some(0)
+        );
+        assert_eq!(listing.all_count_line(&names()), "No messages match “tide”");
+        assert!(listing.shows("tide"));
+    }
+
+    #[test]
+    fn a_refresh_of_one_inbox_puts_new_mail_on_top_and_keeps_what_a_failure_had() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_all(&inboxes());
+        listing.fill_inbox(ticket, 0, Ok(a_page(vec![dated(3, 9)], false)));
+        listing.fill_inbox(ticket, 1, Ok(a_page(vec![dated(3, 8)], false)));
+        let same = a_page(vec![dated(3, 9)], false);
+        assert_eq!(listing.refresh_inbox(ticket, 0, Ok(same.clone())), None);
+        assert_eq!(
+            listing.refresh_inbox(
+                ticket,
+                1,
+                Ok(a_page(vec![dated(4, 10), dated(3, 8)], false))
+            ),
+            Some(1)
+        );
+        assert_eq!(listed(&listing), vec![(1, 4), (0, 3), (1, 3)]);
+        assert_eq!(
+            listing.refresh_inbox(ticket, 0, Err("gone".into())),
+            Some(0)
+        );
+        assert_eq!(listing.refresh_inbox(ticket, 0, Err("gone".into())), None);
+        assert_eq!(listed(&listing), vec![(1, 4), (0, 3), (1, 3)]);
+        assert_eq!(listing.refresh_inbox(ticket, 0, Ok(same)), Some(0));
+        assert!(listing.failures().is_empty());
+    }
+
+    #[test]
+    fn what_went_wrong_is_told_by_kind() {
+        use Trouble::*;
+        for (why, kind) in [
+            (
+                "Google: can't reach the server: imap.gmail.com:993: no route",
+                Offline,
+            ),
+            ("Google: the server closed the connection", Offline),
+            ("Google: reading from the server: timed out", Offline),
+            (
+                "Google: org.freedesktop.DBus.Error.Failed: https://oauth2.googleapis.com/token: io: host lookup",
+                Offline,
+            ),
+            (
+                "Google: sign-in refused: Token has been expired or revoked.",
+                SignInRefused,
+            ),
+            (
+                "Google: the server said: 535 5.7.8 bad credentials",
+                SignInRefused,
+            ),
+            (
+                "Google: org.freedesktop.DBus.Error.Failed: the keyring is locked",
+                KeyringLocked,
+            ),
+            ("the accounts service: the keyring is locked", KeyringLocked),
+            (
+                "the accounts service: org.freedesktop.DBus.Error.ServiceUnknown: x",
+                AccountsDown,
+            ),
+            ("the session bus: no such file", AccountsDown),
+            ("Google: the server refused: NO [OVERQUOTA]", Other),
+        ] {
+            assert_eq!(Trouble::of(why), kind, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_send_that_may_have_gone_is_told_apart() {
+        let why = format!(
+            "Google: {} (the server closed the connection)",
+            autark_pim::smtp::MAY_HAVE_GONE
+        );
+        assert!(may_have_gone(&why));
+        assert!(!may_have_gone("Google: the server said: 554 spam"));
+        assert_eq!(
+            plain_error(&why),
+            "It may have gone. Check before you send it again."
+        );
+    }
+
+    #[test]
+    fn the_first_words_skip_the_greeting_quotes_and_signature() {
+        let of = |text: &str| {
+            first_words(&Message {
+                text: text.to_owned(),
+                ..Message::default()
+            })
+        };
+        assert_eq!(
+            of(
+                "Hi Alex,\n\nThe corner table is free on Saturday.\nSay  yes.\n\nLuca\n-- \nsent from a boat"
+            ),
+            "The corner table is free on Saturday. Say yes. Luca"
+        );
+        assert_eq!(of("On Monday, Ada wrote:\n> Are you in?\nI am."), "I am.");
+        // A greeting with nothing after it is all there is.
+        assert_eq!(of("Hello,"), "Hello,");
+        assert_eq!(of("  \n"), "");
+        let long = of(&"word ".repeat(100));
+        assert!(long.ends_with('…') && long.chars().count() <= 161, "{long}");
     }
 }

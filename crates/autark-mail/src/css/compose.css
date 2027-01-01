@@ -1,0 +1,125 @@
+/* The writing window. Frost and Linen both, tokens only. */
+window.compose .writing {
+  padding: 16px;
+}
+
+window.compose .stage {
+  border: 1px solid @border;
+  border-radius: 12px;
+}
+
+window.compose .stage .ringed {
+  border: 3px solid @paper;
+  border-radius: 999px;
+}
+
+/* The message going into its envelope. */
+window.compose .stage .slip {
+  background-color: @paper;
+  border: 1px solid @border;
+  border-radius: 3px;
+}
+
+window.compose .line {
+  min-height: 37px;
+  border-bottom: 1px solid @border;
+}
+
+window.compose .line:focus-within {
+  border-bottom: 2px solid @accent;
+  min-height: 36px;
+}
+
+window.compose .line.bad {
+  border-bottom: 2px solid @danger;
+  min-height: 36px;
+}
+
+window.compose .line .field-label {
+  font-size: 13px;
+  font-weight: normal;
+  color: @text2;
+}
+
+/* The line is the field: the entry in it has no box of its own. */
+window.compose .line entry {
+  min-height: 0;
+  padding: 2px 0;
+  background: none;
+  border: none;
+  box-shadow: none;
+  outline: none;
+  color: @text;
+}
+
+window.compose .line entry.subject {
+  font-weight: 500;
+}
+
+window.compose .line .from > button {
+  min-height: 0;
+  padding: 3px 8px;
+  background: @control;
+  border: none;
+  box-shadow: none;
+  border-radius: 8px;
+}
+
+window.compose .line .from > button:focus-visible {
+  outline: 2px solid @accent;
+}
+
+window.compose .line .from popover row:selected {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.compose textview.body-text,
+window.compose textview.body-text > text {
+  background: none;
+  color: @text;
+}
+
+window.compose .card {
+  padding: 8px 4px 8px 10px;
+  border: 1px solid @border;
+  border-radius: 10px;
+  background-color: @control;
+}
+
+window.compose .card .name {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+window.compose .card .size {
+  font-size: 11px;
+  color: @text2;
+}
+
+window.compose .card.reading {
+  opacity: 0.6;
+}
+
+window.compose .attachments flowboxchild {
+  padding: 0;
+}
+
+window.compose .trouble label {
+  font-size: 13px;
+  font-weight: 500;
+  color: @danger;
+}
+
+window.compose .note {
+  font-size: 12px;
+  color: @text2;
+}
+
+window.compose .form:disabled {
+  opacity: 0.6;
+}
+
+window.question button.destructive {
+  color: @danger;
+}

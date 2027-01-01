@@ -1,0 +1,149 @@
+/* The frame, the list and the narrow window. Frost and Linen both, tokens only. */
+
+/* The line over the list: the window buttons, and in a narrow window Refresh and New contact. */
+window.contacts .list-head {
+  min-height: 46px;
+  padding: 0 10px 0 var(--space-4);
+}
+
+window.contacts menubutton.scope {
+  margin: var(--space-2) 10px var(--space-1);
+}
+
+window.contacts menubutton.scope > button {
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  border: none;
+  border-radius: var(--radius-control);
+  background: none;
+  box-shadow: none;
+  color: @text;
+  font-weight: normal;
+}
+
+window.contacts menubutton.scope > button:hover,
+window.contacts menubutton.scope > button:checked {
+  background-color: @control;
+}
+
+window.contacts menubutton.scope.current > button {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 500;
+}
+
+/* The theme's ring is in the accent, and can't be seen on it. */
+window.contacts menubutton.scope.current > button:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
+window.contacts .scope .count {
+  font-size: 11px;
+}
+
+window.contacts popover .shown-menu {
+  min-width: 260px;
+}
+
+window.contacts popover .shown-menu button {
+  min-height: 28px;
+  padding: 0 var(--space-2);
+  font-weight: normal;
+}
+
+window.contacts popover .shown-menu button.on {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.contacts popover .shown-menu button.on:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
+window.contacts popover .shown-menu .head {
+  padding: var(--space-1) var(--space-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+window.contacts .people .person {
+  min-height: 38px;
+}
+
+window.contacts .people row.heading .letter {
+  min-height: 24px;
+  margin: 0;
+  padding: 0 18px;
+}
+
+window.contacts .bone {
+  border-radius: 9999px;
+  background-color: @track;
+}
+
+/* What couldn't be read, on a fill of its own to be read on. */
+window.contacts .people .problem {
+  margin: 0 10px 10px;
+  padding: 10px;
+  border-radius: var(--radius-control);
+  background-color: @surface;
+}
+
+window.contacts .people .problem .error {
+  font-size: 11px;
+  color: @danger;
+}
+
+window.contacts.app-pane .app-header.toolbar {
+  min-height: 52px;
+  padding: 0 48px 0 40px;
+}
+
+window.contacts .toolbar .app-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.contacts .toolbar button:not(.close):not(.minimize):not(.maximize),
+window.contacts .list-head button.refresh,
+window.contacts .list-head button.primary {
+  min-height: 30px;
+}
+
+window.contacts button.refresh {
+  min-width: 30px;
+  padding: 0;
+}
+
+window.contacts .toolbar button.back {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+
+/* The way back stands in the margin, so the title keeps to the sheet's words. */
+window.contacts.frost:not(.narrow) .toolbar button.back {
+  margin-left: -36px;
+}
+
+window.contacts .detail {
+  padding: 20px 40px;
+}
+
+window.contacts.narrow.app-pane .app-header.toolbar {
+  padding: 0 var(--space-4);
+}
+
+window.contacts.narrow .detail {
+  padding: var(--space-3);
+}
+
+window.contacts.frost.app-pane.narrow .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
+}
+
+window.contacts:not(.frost) .app-header.toolbar {
+  border-bottom: 1px solid @border;
+}

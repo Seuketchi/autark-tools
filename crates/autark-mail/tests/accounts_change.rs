@@ -1,5 +1,5 @@
-//! Accounts added and removed elsewhere while Mail is open: the app's own window over a stand-in `backend` (as
-//! `examples/fake_mail.rs` does, since a stand-in mail server can't be reached), so there are folders and an open
+//! Accounts added and removed elsewhere while Mail is open: the app's own window over a stand-in `backend`
+//! (`testing/stub.rs`, since a stand-in mail server can't be reached), so there are folders and an open
 //! message to keep. That the signal on the bus reaches the window is `add_account_test`'s to check. It opens a
 //! window: run it in the look harness's headless session (`tests/look/session.sh`),
 //! `cargo test -p autark-mail --test accounts_change -- --ignored add`.
@@ -11,152 +11,17 @@ use std::time::{Duration, Instant};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
+/// What `src/backend.rs` gives the window and compose, from a list the test changes.
+#[path = "../testing/stub.rs"]
+mod backend;
 #[path = "../src/compose.rs"]
 mod compose;
 #[path = "../src/drafts.rs"]
 mod drafts;
 #[path = "../src/logic.rs"]
 mod logic;
-#[path = "../src/window.rs"]
+#[path = "../src/window/mod.rs"]
 mod window;
-
-/// What `src/backend.rs` gives the window and compose, from a list the test changes.
-mod backend {
-    use std::cell::RefCell;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    use autark_accounts::model::{self, Account};
-    use autark_pim::imap::{Folder, Summary};
-    use autark_pim::mime::{Message, Outgoing};
-
-    static ACCOUNTS: Mutex<Vec<Account>> = Mutex::new(Vec::new());
-    /// The accounts service is not answering.
-    pub static DOWN: AtomicBool = AtomicBool::new(false);
-    static HOLD: AtomicBool = AtomicBool::new(false);
-    static GO: AtomicBool = AtomicBool::new(false);
-    /// How often the list was read, and a folder's messages.
-    pub static LISTS: AtomicUsize = AtomicUsize::new(0);
-    pub static PAGES: AtomicUsize = AtomicUsize::new(0);
-
-    thread_local! {
-        static CHANGED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
-    }
-
-    pub fn add(id: &str) {
-        add_at(id, &format!("{id}@x.org"));
-    }
-
-    /// An account called `<id>@x.org` whose address is `email`.
-    pub fn add_at(id: &str, email: &str) {
-        let mut account = model::preset("fastmail", email).unwrap();
-        account.id = id.to_owned();
-        account.name = format!("{id}@x.org");
-        ACCOUNTS.lock().unwrap().push(account);
-    }
-
-    pub fn rename(id: &str, name: &str) {
-        let mut accounts = ACCOUNTS.lock().unwrap();
-        let account = accounts.iter_mut().find(|account| account.id == id);
-        account.expect("the account").name = name.to_owned();
-    }
-
-    /// The next read of the list is not answered until `let_go`; later ones are.
-    pub fn hold_next() {
-        HOLD.store(true, Ordering::SeqCst);
-    }
-
-    pub fn let_go() {
-        GO.store(true, Ordering::SeqCst);
-    }
-
-    pub fn remove(name: &str) {
-        ACCOUNTS
-            .lock()
-            .unwrap()
-            .retain(|account| account.id != name);
-    }
-
-    /// What the accounts service's signal does.
-    pub fn changed() {
-        CHANGED.with_borrow_mut(|changed| changed.as_mut().expect("Mail follows the accounts")());
-    }
-
-    pub async fn follow_accounts(changed: impl FnMut() + 'static) {
-        CHANGED.set(Some(Box::new(changed)));
-    }
-
-    pub fn accounts() -> Result<Vec<Account>, String> {
-        let list = ACCOUNTS.lock().unwrap().clone();
-        let held = HOLD.swap(false, Ordering::SeqCst);
-        LISTS.fetch_add(1, Ordering::SeqCst);
-        while held && !GO.swap(false, Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        if DOWN.load(Ordering::SeqCst) {
-            return Err("the accounts service: it stopped".to_owned());
-        }
-        Ok(list)
-    }
-
-    /// Inbox and Archive; `bad`'s sign-in fails.
-    pub fn folders(account: &Account) -> Result<Vec<Folder>, String> {
-        if account.id == "bad" {
-            return Err(format!("{}: wrong password", account.name));
-        }
-        Ok(["INBOX", "Archive"]
-            .map(|name| Folder {
-                name: name.to_owned(),
-                delimiter: "/".to_owned(),
-                flags: Vec::new(),
-            })
-            .into())
-    }
-
-    fn subject(account: &Account, folder: &str, uid: u32) -> String {
-        format!("{} {folder} {uid}", account.id)
-    }
-
-    pub fn page(
-        account: &Account,
-        folder: &str,
-        _query: &str,
-        _below: Option<u32>,
-        _count: usize,
-    ) -> Result<super::logic::Page, String> {
-        PAGES.fetch_add(1, Ordering::SeqCst);
-        let summaries = [3, 2, 1]
-            .map(|uid| Summary {
-                uid,
-                subject: subject(account, folder, uid),
-                ..Summary::default()
-            })
-            .into();
-        Ok(super::logic::Page {
-            summaries,
-            more: false,
-        })
-    }
-
-    pub fn read(account: &Account, folder: &str, uid: u32) -> Result<Message, String> {
-        Ok(Message {
-            subject: subject(account, folder, uid),
-            ..Message::default()
-        })
-    }
-
-    pub fn trash(_: &Account, _: &str, _: u32) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub fn send(_: &Account, _: Outgoing) -> Result<super::logic::Sent, String> {
-        Ok(super::logic::Sent::Done)
-    }
-
-    pub fn unlock() -> Result<(), String> {
-        Ok(())
-    }
-}
 
 /// Runs the main loop until `done` holds, ten seconds at most.
 #[track_caller]
@@ -192,11 +57,12 @@ fn all<W: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>) -> Vec<W> {
         .collect()
 }
 
-/// The labels' words under `root`, run together.
+/// The labels' words under `root`, run together; a label saying nothing (a count of none) is left out.
 fn words(root: &impl IsA<gtk::Widget>) -> String {
     all::<gtk::Label>(root)
         .iter()
         .map(|label| label.text().to_string())
+        .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" | ")
 }
@@ -204,16 +70,16 @@ fn words(root: &impl IsA<gtk::Widget>) -> String {
 fn button(root: &impl IsA<gtk::Widget>, label: &str) -> Option<gtk::Button> {
     all::<gtk::Button>(root)
         .into_iter()
-        .find(|button| button.label().is_some_and(|text| text == label))
+        .find(|button| button.label().is_some_and(|text| text == label) || words(button) == label)
 }
 
 fn rows(list: &gtk::ListBox) -> Vec<gtk::ListBoxRow> {
     (0..).map_while(|index| list.row_at_index(index)).collect()
 }
 
-/// The sidebar's lines after "Unsent drafts".
+/// The sidebar's lines after "All inboxes" and "Unsent drafts".
 fn lines(sidebar: &gtk::ListBox) -> Vec<String> {
-    rows(sidebar).iter().skip(1).map(words).collect()
+    rows(sidebar).iter().skip(2).map(words).collect()
 }
 
 fn folder_row(sidebar: &gtk::ListBox, account: &str, folder: &str) -> gtk::ListBoxRow {
@@ -259,6 +125,41 @@ fn accounts_added_and_removed_elsewhere_leave_what_is_open_alone() {
     let (sidebar, list) = (lists[0].clone(), lists[1].clone());
     let has = |name: &str| lines(&sidebar).contains(&format!("{name}@x.org"));
     until("both accounts", || has("ada") && has("bob"));
+
+    // It opens on All inboxes: the Inbox of every account, listed together.
+    let all_row = || sidebar.row_at_index(0);
+    let title = || {
+        all::<gtk::Label>(&mail.window)
+            .into_iter()
+            .find(|label| label.has_css_class("app-title"))
+            .expect("the title")
+            .text()
+    };
+    let lists_both = || {
+        let words = words(&list);
+        words.contains("ada INBOX 3") && words.contains("bob INBOX 3")
+    };
+    until("both inboxes", lists_both);
+    assert_eq!(sidebar.selected_row(), all_row(), "All inboxes");
+    assert_eq!(title(), "All inboxes");
+
+    // Each account's Inbox still opens by itself.
+    for (account, other) in [("ada", "bob"), ("bob", "ada")] {
+        sidebar.select_row(Some(&folder_row(&sidebar, account, "Inbox")));
+        until("its inbox alone", || {
+            let words = words(&list);
+            words.contains(&format!("{account} INBOX 3"))
+                && !words.contains(&format!("{other} INBOX"))
+        });
+        assert_eq!(title(), "Inbox");
+    }
+
+    // A slow answer for what was left is dropped.
+    sidebar.select_row(all_row().as_ref());
+    sidebar.select_row(Some(&folder_row(&sidebar, "ada", "Archive")));
+    until("the folder", || words(&list).contains("ada Archive 2"));
+    spin();
+    assert!(!words(&list).contains("INBOX"), "{}", words(&list));
 
     // A message of bob's is open.
     let archive = folder_row(&sidebar, "bob", "Archive");
@@ -391,21 +292,31 @@ fn accounts_added_and_removed_elsewhere_leave_what_is_open_alone() {
     backend::remove("bob");
     backend::changed();
     until("bob gone", || !has("bob"));
-    until("another inbox", || words(&list).contains("carol INBOX 3"));
+    until("All inboxes again", || {
+        words(&list).contains("carol INBOX 3")
+    });
     assert!(!open("bob Archive 2"));
-    assert_eq!(
-        sidebar.selected_row(),
-        Some(folder_row(&sidebar, "carol", "Inbox"))
-    );
+    assert_eq!(sidebar.selected_row(), all_row());
+
+    // In All inboxes, one added brings its Inbox into the list and one removed takes it out.
+    backend::add("fay");
+    backend::changed();
+    until("fay's inbox", || words(&list).contains("fay INBOX 3"));
+    backend::remove("fay");
+    backend::changed();
+    until("fay's inbox gone", || {
+        !words(&list).contains("fay INBOX") && words(&list).contains("carol INBOX 3")
+    });
+    assert_eq!(sidebar.selected_row(), all_row());
 
     // While the drafts are shown, they stay.
-    sidebar.select_row(sidebar.row_at_index(0).as_ref());
+    sidebar.select_row(sidebar.row_at_index(1).as_ref());
     until("the drafts", || !words(&list).contains("carol INBOX"));
     backend::remove("dave");
     backend::changed();
     until("dave gone", || !has("dave"));
     spin();
-    assert_eq!(sidebar.selected_row(), sidebar.row_at_index(0));
+    assert_eq!(sidebar.selected_row(), sidebar.row_at_index(1));
 
     // One that can't sign in says so.
     backend::add("bad");

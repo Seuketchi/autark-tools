@@ -1,6 +1,9 @@
 //! How contacts are ordered, found and labelled. Nothing here touches the network or a window.
 
-use autark_pim::vcard::Contact;
+use autark_pim::vcard::{Birthday, Contact};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate};
+
+use crate::backend::CHANGED;
 
 /// What a contact is called in a list: the name, else the first address or number, else a placeholder.
 pub fn title(contact: &Contact) -> String {
@@ -74,6 +77,51 @@ pub fn matches(contact: &Contact, query: &str) -> bool {
     })
 }
 
+/// Whether a write may have reached the server: the request's own address, and no answer to it. A refusal, a
+/// connection that was never made and whatever stopped it before that say otherwise.
+pub fn answer_lost(why: &str) -> bool {
+    (why.starts_with("http://") || why.starts_with("https://"))
+        && !why.contains("the server answered")
+}
+
+/// Whether no connection was made, which is said as `host:port: …`.
+pub fn unreached(why: &str) -> bool {
+    (why.split_once(": "))
+        .and_then(|(to, _)| to.rsplit_once(':'))
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+}
+
+/// `text` as a sentence.
+pub fn sentence(text: &str) -> String {
+    let mut letters = text.chars();
+    let mut sentence: String = letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default();
+    if !sentence.ends_with(['.', '!', '?', '…']) {
+        sentence.push('.');
+    }
+    sentence
+}
+
+/// Why one write to a server didn't happen, with no address and no code in it: what follows a colon.
+pub fn reason(why: &str) -> String {
+    let said = if why == CHANGED {
+        "it was changed somewhere else since you opened it"
+    } else if answer_lost(why) {
+        "the server didn’t answer, so it may have gone through"
+    } else if why.contains("the server answered 401") {
+        "the server refused the sign-in"
+    } else if why.contains("the server answered") {
+        "the server refused"
+    } else if unreached(why) {
+        "the server can’t be reached"
+    } else {
+        return plain_error(why);
+    };
+    said.to_owned()
+}
+
 /// An error from the backend in plain words, for a label that must stay small; the original goes in a tooltip.
 pub fn plain_error(why: &str) -> String {
     if autark_accounts::secrets::is_locked(why) {
@@ -127,9 +175,70 @@ pub fn valid_email(text: &str) -> bool {
     })
 }
 
+/// Now, unless `AUTARK_PIM_NOW` fixes it (`2026-12-28T10:20:00+08:00`), in the zone days are told in.
+#[allow(dead_code)] // for the pages that show their time and birthdays, C-04 to C-07
+pub fn now() -> DateTime<FixedOffset> {
+    clock(std::env::var("AUTARK_PIM_NOW").ok().as_deref())
+}
+
+fn clock(fixed: Option<&str>) -> DateTime<FixedOffset> {
+    fixed
+        .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+        .unwrap_or_else(|| Local::now().fixed_offset())
+}
+
+/// The next day, `today` or later, that is `birthday`, and the age it makes them when the year is known. One on 29
+/// February comes on the 28th in other years.
+#[allow(dead_code)] // for the birthdays of C-05 and C-07
+pub fn next_birthday(birthday: Birthday, today: NaiveDate) -> Option<(NaiveDate, Option<i32>)> {
+    if birthday.is_empty() {
+        return None;
+    }
+    let in_year = |year| {
+        NaiveDate::from_ymd_opt(year, birthday.month, birthday.day).or_else(|| {
+            let leap_day = birthday.month == 2 && birthday.day == 29;
+            NaiveDate::from_ymd_opt(year, 2, 28).filter(|_| leap_day)
+        })
+    };
+    let next = in_year(today.year())
+        .filter(|day| *day >= today)
+        .or_else(|| in_year(today.year() + 1))?;
+    let age = birthday.year.map(|born| next.year() - born);
+    Some((next, age.filter(|age| *age >= 0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clock_can_be_fixed() {
+        let fixed = clock(Some("2026-12-28T10:20:00+08:00"));
+        assert_eq!(fixed.to_rfc3339(), "2026-12-28T10:20:00+08:00");
+        assert_eq!(fixed.date_naive().to_string(), "2026-12-28");
+        let day = |time: DateTime<FixedOffset>| time.timestamp() > 1_700_000_000;
+        assert!(day(clock(None)) && day(clock(Some("soon"))));
+    }
+
+    #[test]
+    fn a_birthday_is_found_on_its_next_day() {
+        let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let born = |year, month, day| Birthday { year, month, day };
+        let today = date(2026, 12, 28);
+        let next = |birthday| next_birthday(birthday, today);
+        assert_eq!(next(born(Some(1996), 12, 28)), Some((today, Some(30))));
+        assert_eq!(next(born(None, 12, 29)), Some((date(2026, 12, 29), None)));
+        assert_eq!(
+            next(born(Some(1967), 1, 2)),
+            Some((date(2027, 1, 2), Some(60)))
+        );
+        assert_eq!(next(born(None, 2, 29)), Some((date(2027, 2, 28), None)));
+        assert_eq!(
+            next_birthday(born(None, 2, 29), date(2028, 2, 1)),
+            Some((date(2028, 2, 29), None))
+        );
+        assert_eq!(next(Birthday::default()), None);
+    }
 
     fn contact(name: &str, email: &str) -> Contact {
         Contact {
@@ -188,6 +297,39 @@ mod tests {
             assert_eq!(matches(&ada, query), query != "020-7946", "{query}");
         }
         assert!(!matches(&ada, "grace") && !matches(&ada, "ada grace"));
+    }
+
+    #[test]
+    fn a_failed_write_has_its_reason_in_words() {
+        let at = "http://dav.example/a/b.vcf";
+        for (why, said) in [
+            (
+                format!("{at}: the server answered 500: broken"),
+                "the server refused",
+            ),
+            (
+                format!("{at}: the server answered 401"),
+                "the server refused the sign-in",
+            ),
+            (
+                format!("{at}: the server's answer was cut short"),
+                "the server didn’t answer, so it may have gone through",
+            ),
+            (
+                "dav.example:443: Connection refused".to_owned(),
+                "the server can’t be reached",
+            ),
+            (
+                CHANGED.to_owned(),
+                "it was changed somewhere else since you opened it",
+            ),
+            (
+                "that group is no longer there".to_owned(),
+                "that group is no longer there",
+            ),
+        ] {
+            assert_eq!(reason(&why), said, "{why}");
+        }
     }
 
     #[test]

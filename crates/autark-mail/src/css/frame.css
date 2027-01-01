@@ -1,0 +1,131 @@
+/* The toolbar, the sidebar, the status bar and the sheet. Frost and Linen both, tokens only. */
+
+window.mail.app-pane .app-header.toolbar {
+  min-height: 48px;
+  padding: 0 2px 0 12px;
+}
+
+window.mail .toolbar .app-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.mail .toolbar entry.app-search {
+  min-height: 30px;
+}
+
+window.mail .toolbar button.refresh {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+}
+
+window.mail .toolbar button.new-message {
+  min-height: 30px;
+  padding: 0 12px;
+}
+
+window.mail .sidebar-head {
+  min-height: 48px;
+  margin-left: -2px;
+}
+
+window.mail .sidebar row {
+  min-height: 28px;
+  padding: 0 8px 0 6px;
+}
+
+window.mail .sidebar row.heading {
+  padding: 0;
+}
+
+window.mail .sidebar .count {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.mail .sidebar row:selected label {
+  font-weight: 500;
+}
+
+window.mail .sidebar .account {
+  margin-top: 10px;
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: @text;
+}
+
+window.mail .statusbar {
+  min-height: 34px;
+  padding: 0 12px;
+}
+
+window.mail .statusbar .status {
+  padding: 0;
+  font-size: 12px;
+  color: @text;
+}
+
+window.mail .statusbar .status.error {
+  color: @danger;
+}
+
+window.mail .statusbar button {
+  min-height: 24px;
+  padding: 0 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Frost: the column beside the sidebar is inset from the window's edge. */
+
+window.mail.frost .sidebar {
+  padding: 0 10px 10px;
+}
+
+window.mail.frost.app-pane .app-sheet {
+  margin: 0 8px 0 0;
+}
+
+window.mail.frost .statusbar {
+  margin-right: 8px;
+}
+
+/* On the glass an error keeps its red on a solid fill. */
+window.mail.frost.app-pane .statusbar .status.error {
+  margin: 4px 0;
+  padding: 2px 8px;
+  border-radius: var(--radius-control);
+  background-color: @surface;
+}
+
+/* Linen draws the toolbar and the status bar on its own surface, ruled off from the sheet. */
+
+window.mail:not(.frost) .app-header.toolbar {
+  border-bottom: 1px solid @border;
+  padding: 0 8px 0 12px;
+  min-height: 48px;
+}
+
+window.mail:not(.frost) .sidebar {
+  padding-bottom: 8px;
+}
+
+window.mail:not(.frost) .sidebar-head {
+  min-height: 0;
+}
+
+window.mail:not(.frost) .statusbar {
+  border-top: 1px solid @border;
+}
+
+window.mail:not(.frost) .statusbar .status {
+  color: @text3;
+}
+
+window.mail:not(.frost) .statusbar .status.error {
+  color: @danger;
+}

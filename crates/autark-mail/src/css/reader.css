@@ -1,0 +1,93 @@
+/* The open message. Frost and Linen both, tokens only. */
+
+/* The letterhead: words over the day's picture. */
+window.mail .reader .letterhead .head {
+  padding: 20px;
+}
+
+window.mail .reader .letterhead label.subject {
+  font-size: 20px;
+  font-weight: 600;
+  color: @heading;
+}
+
+window.mail .reader .letterhead label.from {
+  font-size: 14px;
+  font-weight: 500;
+  color: @text;
+}
+
+/* The address beside the sender's name is set plainer than the name. */
+window.mail .reader .letterhead label.address {
+  font-size: 13px;
+  color: @text;
+}
+
+window.mail .reader .letterhead label.meta {
+  font-size: 12px;
+  color: @text2;
+}
+
+window.mail .reader .letterhead menubutton.others > button {
+  min-height: 22px;
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* Reply, Reply all, Forward, and Delete at the far end. */
+window.mail .reader button.action {
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* A narrow page's signs without words stand in squares. */
+window.mail .reader button.action.small {
+  min-width: 30px;
+  padding: 0;
+}
+
+window.mail:not(.frost) .reader button.action:disabled {
+  opacity: 0.45;
+}
+
+/* The message's text. */
+window.mail .reader .letter-text scrolledwindow textview.body {
+  font-size: 15px;
+}
+
+/* By a link whose words name another site. */
+window.mail .reader .link-card {
+  min-width: 300px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid @danger;
+  background-color: @surface;
+  box-shadow: 0 8px 24px alpha(black, 0.18);
+}
+
+window.mail .reader .link-card .warning {
+  font-size: 13px;
+  font-weight: 500;
+  color: @text;
+}
+
+window.mail .reader .link-card .address {
+  font-family: "Geist Mono", monospace;
+  font-size: 12px;
+  color: @text2;
+}
+
+/* Why a message did not open. */
+window.mail .reader label.why-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: @text;
+}
+
+window.mail .reader label.why {
+  color: @text2;
+}

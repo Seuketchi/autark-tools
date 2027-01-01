@@ -1,0 +1,47 @@
+/* The editor, on the card's place in the sheet. Frost and Linen both, tokens only. */
+
+window.contacts .editor-top {
+  border: 1px solid @border;
+  border-radius: 14px;
+}
+
+window.contacts .editor-top entry {
+  background-color: alpha(@surface, 0.85);
+}
+
+window.contacts .editor-halo {
+  border-radius: 9999px;
+  box-shadow: 0 0 0 2px @surface, 0 0 0 14px alpha(@accent, 0.12);
+}
+
+window.contacts .editor-face {
+  border-radius: 9999px;
+  background-color: @bubble;
+  color: @text;
+}
+
+window.contacts .editor-initials {
+  font-size: 30px;
+  font-weight: 600;
+}
+
+window.contacts .editing .lines {
+  border: 1px solid @border;
+  border-radius: var(--radius-control);
+  padding: var(--space-2) var(--space-3);
+}
+
+window.contacts .editing .lines textview,
+window.contacts .editing .lines textview text {
+  background: none;
+}
+
+window.contacts .editing .wrong {
+  color: @danger;
+  font-size: 12px;
+}
+
+window.contacts .editing .elsewhere {
+  color: @warning;
+  font-size: 12px;
+}
