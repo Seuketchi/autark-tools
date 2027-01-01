@@ -62,8 +62,61 @@ fn parse(url: &str) -> Result<Url, String> {
     })
 }
 
-/// Sends the request and returns the final answer.
+impl Url {
+    /// `scheme://host`, with the port when it isn't the scheme's own.
+    fn origin(&self) -> String {
+        let (scheme, usual) = if self.secure {
+            ("https", 443)
+        } else {
+            ("http", 80)
+        };
+        if self.port == usual {
+            format!("{scheme}://{}", self.host)
+        } else {
+            format!("{scheme}://{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// Whether `host` is where a provider keeps an account that signed in at `server`. iCloud documents one such
+/// move: from `contacts.icloud.com` (or `caldav`) to a numbered host of the same service, such as
+/// `p34-contacts.icloud.com`. Google's CardDAV stays on `www.googleapis.com`, and no other provider is known to move.
+fn providers_own(server: &str, host: &str) -> bool {
+    ["contacts.icloud.com", "caldav.icloud.com"]
+        .iter()
+        .any(|service| {
+            server.eq_ignore_ascii_case(service)
+                && host
+                    .to_ascii_lowercase()
+                    .strip_suffix(service)
+                    .and_then(|rest| rest.strip_prefix('p')?.strip_suffix('-'))
+                    .is_some_and(|number| {
+                        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+        })
+}
+
+/// An account's password or token goes to the server it signed in to (the same scheme, host and port) and to
+/// its provider's own other host, whatever a redirect or a reply names. Anywhere else is refused, as is `http` for
+/// an account signed in over `https`.
+fn may_send(server: &str, url: &str) -> Result<(), String> {
+    let (home, to) = (parse(server)?, parse(url)?);
+    let own = home.host.eq_ignore_ascii_case(&to.host)
+        || (to.secure && providers_own(&home.host, &to.host));
+    if own && home.secure == to.secure && home.port == to.port {
+        return Ok(());
+    }
+    Err(format!(
+        "{} isn't the server this account signs in to ({}), so your sign-in was not sent there",
+        to.origin(),
+        home.origin()
+    ))
+}
+
+/// Sends the request, with whatever `headers` sign it in, and returns the final answer. It goes to `server`, the
+/// account's own (see [`may_send`]): so does each redirect, or it is not followed.
 pub fn request(
+    server: &str,
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
@@ -71,6 +124,7 @@ pub fn request(
 ) -> Result<Response, String> {
     let mut url = url.to_owned();
     for _ in 0..=REDIRECTS {
+        may_send(server, &url)?;
         let response = once(method, &url, headers, body)?;
         if matches!(response.status, 301 | 302 | 307 | 308)
             && !response.header("location").is_empty()
@@ -232,6 +286,60 @@ mod tests {
         );
         assert!(read_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", "u").is_err());
         assert!(read_response(b"garbage", "u").is_err());
+    }
+
+    #[test]
+    fn a_sign_in_stays_with_its_own_server() {
+        let may = |server, url| may_send(server, url).is_ok();
+        let icloud = "https://contacts.icloud.com/";
+        assert!(may(icloud, "https://contacts.icloud.com:443/1/card/"));
+        assert!(may(icloud, "https://p34-contacts.icloud.com:443/1/card/"));
+        for url in [
+            "http://contacts.icloud.com/",
+            "http://p34-contacts.icloud.com/",
+            "http://p34-contacts.icloud.com:443/",
+            "https://p34-contacts.icloud.com:8443/",
+            "https://p34-caldav.icloud.com/",
+            "https://p-contacts.icloud.com/",
+            "https://px-contacts.icloud.com/",
+            "https://p34-contacts.icloud.com.example.org/",
+            "https://evil.p34-contacts.icloud.com/",
+            "https://contacts.icloud.com.example.org/",
+            "https://www.icloud.com/",
+        ] {
+            assert!(!may(icloud, url), "{url}");
+        }
+        assert!(may(
+            "https://caldav.icloud.com/",
+            "https://p07-caldav.icloud.com/"
+        ));
+        // Only an account at iCloud itself has numbered hosts.
+        assert!(!may(
+            "https://contacts.example.org/",
+            "https://p34-contacts.example.org/"
+        ));
+
+        let google = "https://www.googleapis.com/.well-known/carddav";
+        assert!(may(
+            google,
+            "https://www.googleapis.com/carddav/v1/principals/ada/"
+        ));
+        assert!(!may(google, "https://googleapis.com/"));
+        assert!(!may(google, "https://apidata.googleusercontent.com/"));
+
+        assert!(may(
+            "https://Cloud.Example.org/dav",
+            "https://cloud.example.org:443/x"
+        ));
+        assert!(!may(
+            "https://cloud.example.org/",
+            "https://cloud.example.org:8443/"
+        ));
+        assert_eq!(
+            may_send("https://cloud.example.org/", "http://cloud.example.org/x").unwrap_err(),
+            "http://cloud.example.org isn't the server this account signs in to (https://cloud.example.org), \
+             so your sign-in was not sent there"
+        );
     }
 
     #[test]

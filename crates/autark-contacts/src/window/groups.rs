@@ -1114,7 +1114,7 @@ mod tests {
     fn open(id: &str) -> (Server, Rc<Contacts>) {
         let server = Server::new(&[ADA, GRACE, LINUS, ZED]);
         let backend = server.read(&["home", "work"]);
-        backend.stand_in();
+        backend.stand_in(server.url(""));
         let app = check::frost_app(id, crate::css::SHEET);
         let me = Contacts::new(&app, Arc::new(backend));
         me.window.present();

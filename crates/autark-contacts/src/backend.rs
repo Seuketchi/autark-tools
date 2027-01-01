@@ -87,9 +87,9 @@ struct State {
     empty: Vec<(String, String)>,
     /// Each rename that stopped half way, which may be tried again.
     renaming: Vec<Renaming>,
-    /// Set by a test whose server needs no accounts service.
+    /// Set by a test whose server needs no accounts service: its address.
     #[cfg(test)]
-    stand_in: bool,
+    stand_in: Option<String>,
     /// How many writes have been taken in, and the number of the last one into each book.
     writes: u64,
     written: HashMap<String, u64>,
@@ -218,9 +218,9 @@ impl Backend {
     /// failures come back as text, and what was fetched earlier for that account stays.
     pub fn refresh(&self) -> Vec<String> {
         match accounts() {
-            Ok(accounts) => {
-                self.refresh_with(&accounts, |account| Ok(Dav::new(credentials(account)?)))
-            }
+            Ok(accounts) => self.refresh_with(&accounts, |account| {
+                Ok(Dav::new(credentials(account)?, &account.carddav))
+            }),
             Err(why) => vec![why],
         }
     }
@@ -300,11 +300,12 @@ impl Backend {
     /// The server of the account, and which service it is.
     fn reach(&self, account_id: &str) -> Result<(Dav, String), String> {
         #[cfg(test)]
-        if self.with(|state| state.stand_in) {
-            return Ok((tests::dav(), "generic".to_owned()));
+        if let Some(server) = self.with(|state| state.stand_in.clone()) {
+            return Ok((tests::dav(&server), "generic".to_owned()));
         }
         let account = account(account_id)?;
-        Ok((Dav::new(credentials(&account)?), account.provider))
+        let dav = Dav::new(credentials(&account)?, &account.carddav);
+        Ok((dav, account.provider))
     }
 
     /// The person at `resource`; of a file that holds several, the one called `uid`. Never a group card.
@@ -1112,9 +1113,9 @@ fn read_book(dav: &Dav, url: &str) -> Result<Vec<Stored>, String> {
 
 #[cfg(test)]
 impl Backend {
-    /// Writes go to a test's own server, with no accounts service to ask.
-    pub fn stand_in(&self) {
-        self.with(|state| state.stand_in = true);
+    /// Writes go to a test's own server at `server`, with no accounts service to ask.
+    pub fn stand_in(&self, server: String) {
+        self.with(|state| state.stand_in = Some(server));
     }
 
     /// Stands in for a fetch: the window's tests show these books.
@@ -1341,7 +1342,11 @@ pub(crate) mod tests {
                 .iter()
                 .map(|id| self.account(id, "generic"))
                 .collect();
-            assert!(backend.refresh_with(&accounts, |_| Ok(dav())).is_empty());
+            assert!(
+                backend
+                    .refresh_with(&accounts, |_| Ok(self.dav()))
+                    .is_empty()
+            );
         }
 
         /// Another device adds a line to the card.
@@ -1376,6 +1381,10 @@ pub(crate) mod tests {
             .unwrap()
         }
 
+        pub(crate) fn dav(&self) -> Dav {
+            dav(&self.url(""))
+        }
+
         pub(crate) fn url(&self, path: &str) -> String {
             format!("http://127.0.0.1:{}{path}", self.port)
         }
@@ -1388,18 +1397,19 @@ pub(crate) mod tests {
                 .map(|id| self.account(id, "generic"))
                 .collect();
             assert_eq!(
-                backend.refresh_with(&accounts, |_| Ok(dav())),
+                backend.refresh_with(&accounts, |_| Ok(self.dav())),
                 Vec::<String>::new()
             );
             backend
         }
     }
 
-    pub(super) fn dav() -> Dav {
-        Dav::new(Auth::Basic {
+    pub(super) fn dav(server: &str) -> Dav {
+        let auth = Auth::Basic {
             user: "alex".into(),
             password: "pw".into(),
-        })
+        };
+        Dav::new(auth, server)
     }
 
     const MAYA: (&str, &str) = (
@@ -1470,12 +1480,13 @@ pub(crate) mod tests {
         let backend = server.read(&["home"]);
         let held = names(&backend);
         server.served.lock().unwrap().homeless = true;
-        let problems = backend.refresh_with(&[server.account("home", "generic")], |_| Ok(dav()));
+        let problems =
+            backend.refresh_with(&[server.account("home", "generic")], |_| Ok(server.dav()));
         assert_eq!(names(&backend), held);
         assert_eq!(problems.len(), 1, "{problems:?}");
         // With nothing held, the address is taken to be the book, as before.
         let account = server.account("home", "generic");
-        let problems = Backend::default().refresh_with(&[account], |_| Ok(dav()));
+        let problems = Backend::default().refresh_with(&[account], |_| Ok(server.dav()));
         assert!(problems.is_empty(), "{problems:?}");
     }
 
@@ -1503,7 +1514,7 @@ pub(crate) mod tests {
         assert_eq!(group(&backend, "Low Tide").1, ["ines"]);
         let tide = server.url(TIDE.0);
         assert!(
-            backend.delete_with(&dav(), &tide, "1").is_err(),
+            backend.delete_with(&server.dav(), &tide, "1").is_err(),
             "Contacts1 Delete must not reach a group card"
         );
         assert!(server.writes().is_empty());
@@ -1524,7 +1535,7 @@ pub(crate) mod tests {
         );
         let before = server.card(MAYA.0);
         backend
-            .update_with(&dav(), &url, "1", edited.clone())
+            .update_with(&server.dav(), &url, "1", edited.clone())
             .unwrap();
         assert_eq!(server.writes(), [format!("PUT {} 1", MAYA.0)]);
         let after = server.card(MAYA.0);
@@ -1536,7 +1547,9 @@ pub(crate) mod tests {
         }
         assert!(after.contains("\r\nORG:Coastline\r\n"), "{after}");
         // The next save goes over the version the last one made.
-        backend.update_with(&dav(), &url, "2", edited).unwrap();
+        backend
+            .update_with(&server.dav(), &url, "2", edited)
+            .unwrap();
         assert_eq!(server.writes(), [format!("PUT {} 2", MAYA.0)]);
     }
 
@@ -1547,8 +1560,8 @@ pub(crate) mod tests {
         let shown = backend.stored(&server.url(MAYA.0), None).unwrap().1;
         server.touch(MAYA.0);
         // The sync that lands while the keyring or the token is waited for.
-        backend.refresh_with(&[server.account("home", "generic")], |_| Ok(dav()));
-        let answer = backend.delete_with(&dav(), &shown.url, &shown.etag);
+        backend.refresh_with(&[server.account("home", "generic")], |_| Ok(server.dav()));
+        let answer = backend.delete_with(&server.dav(), &shown.url, &shown.etag);
         assert_eq!(answer, Err(CHANGED.to_owned()));
         assert!(server.writes().is_empty());
     }
@@ -1573,18 +1586,29 @@ pub(crate) mod tests {
         backend.refresh_with(&accounts, |account| {
             if account.id == "work" {
                 let home = server.url("/home/book/");
-                backend.create_with(&dav(), &home, new.clone()).unwrap();
                 backend
-                    .update_with(&dav(), &server.url(OWEN.0), &owen.etag, edited.clone())
+                    .create_with(&server.dav(), &home, new.clone())
+                    .unwrap();
+                backend
+                    .update_with(
+                        &server.dav(),
+                        &server.url(OWEN.0),
+                        &owen.etag,
+                        edited.clone(),
+                    )
                     .unwrap();
             }
-            Ok(dav())
+            Ok(server.dav())
         });
         let held = names(&backend);
         assert!(held.contains(&"New Person".to_owned()), "{held:?}");
         assert!(held.contains(&"Owen Changed".to_owned()), "{held:?}");
         // The next sync is not held back by them.
-        assert!(backend.refresh_with(&accounts, |_| Ok(dav())).is_empty());
+        assert!(
+            backend
+                .refresh_with(&accounts, |_| Ok(server.dav()))
+                .is_empty()
+        );
         assert_eq!(names(&backend), held);
     }
 
@@ -1596,15 +1620,17 @@ pub(crate) mod tests {
         let (url, before) = (server.url(MAYA.0), server.card(MAYA.0));
         let edited = logic::build("maya", "Maya C.", "", "", "", "");
         assert_eq!(
-            backend.update_with(&dav(), &url, "1", edited).unwrap_err(),
+            backend
+                .update_with(&server.dav(), &url, "1", edited)
+                .unwrap_err(),
             CHANGED
         );
-        assert!(backend.delete_with(&dav(), &url, "1").is_err());
+        assert!(backend.delete_with(&server.dav(), &url, "1").is_err());
         assert_eq!(server.card(MAYA.0), before);
         let taken = logic::build("owen", "Someone Else", "", "", "", "");
         assert!(
             backend
-                .create_with(&dav(), &server.url("/home/book/"), taken)
+                .create_with(&server.dav(), &server.url("/home/book/"), taken)
                 .is_err()
         );
         assert!(server.card(OWEN.0).contains("Owen Ellis"));
@@ -1637,7 +1663,10 @@ pub(crate) mod tests {
                 .all(|source| source.at.is_some() && source.failure.is_none())
         );
         server.fail("REPORT /work/book/");
-        assert_eq!(backend.refresh_with(&accounts, |_| Ok(dav())).len(), 1);
+        assert_eq!(
+            backend.refresh_with(&accounts, |_| Ok(server.dav())).len(),
+            1
+        );
         let second = backend.books();
         assert!(
             second[1]
@@ -1655,7 +1684,10 @@ pub(crate) mod tests {
         // A server whose books can't be listed hasn't none.
         server.heal();
         server.fail("PROPFIND /home/");
-        assert_eq!(backend.refresh_with(&accounts, |_| Ok(dav())).len(), 1);
+        assert_eq!(
+            backend.refresh_with(&accounts, |_| Ok(server.dav())).len(),
+            1
+        );
         assert_eq!(names(&backend).len(), 5);
     }
 
@@ -1665,15 +1697,15 @@ pub(crate) mod tests {
         let backend = server.read(&["home", "work"]);
         let (family, _) = group(&backend, "Family");
         backend
-            .add_to_group_with(&dav(), &family, &server.url(MAYA.0))
+            .add_to_group_with(&server.dav(), &family, &server.url(MAYA.0))
             .unwrap();
         assert!(server.card(MAYA.0).contains("\r\nCATEGORIES:Family\r\n"));
         assert!(server.card(MAYA.0).contains("\r\nNOTE:two\r\n"));
         backend
-            .remove_from_group_with(&dav(), &family, &server.url(MAYA.0))
+            .remove_from_group_with(&server.dav(), &family, &server.url(MAYA.0))
             .unwrap();
         backend
-            .remove_from_group_with(&dav(), &family, &server.url(NENA.0))
+            .remove_from_group_with(&server.dav(), &family, &server.url(NENA.0))
             .unwrap();
         assert!(server.card(NENA.0).contains("\r\nCATEGORIES:Friends\r\n"));
         // Nothing on the server can hold a word nobody has; it stays here, empty.
@@ -1682,7 +1714,7 @@ pub(crate) mod tests {
         let (tide, _) = group(&backend, "Low Tide");
         server.writes();
         backend
-            .add_to_group_with(&dav(), &tide, &server.url(KENJI.0))
+            .add_to_group_with(&server.dav(), &tide, &server.url(KENJI.0))
             .unwrap();
         assert_eq!(server.writes(), [format!("PUT {} 1", TIDE.0)]);
         assert!(
@@ -1692,7 +1724,7 @@ pub(crate) mod tests {
         );
         assert_eq!(group(&backend, "Low Tide").1, ["ines", "kenji"]);
         backend
-            .remove_from_group_with(&dav(), &tide, &server.url(INES.0))
+            .remove_from_group_with(&server.dav(), &tide, &server.url(INES.0))
             .unwrap();
         assert_eq!(group(&backend, "Low Tide").1, ["kenji"]);
         assert!(
@@ -1701,7 +1733,7 @@ pub(crate) mod tests {
         );
         assert!(
             backend
-                .add_to_group_with(&dav(), &tide, &server.url(MAYA.0))
+                .add_to_group_with(&server.dav(), &tide, &server.url(MAYA.0))
                 .is_err(),
             "another book"
         );
@@ -1713,7 +1745,7 @@ pub(crate) mod tests {
         let backend = server.read(&["home", "work"]);
         let (home, work) = (server.url("/home/book/"), server.url("/work/book/"));
         backend
-            .create_group_with(&dav(), "home", &home, "Climbing", "icloud")
+            .create_group_with(&server.dav(), "home", &home, "Climbing", "icloud")
             .unwrap();
         assert!(
             server.writes().is_empty(),
@@ -1721,11 +1753,11 @@ pub(crate) mod tests {
         );
         assert!(
             backend
-                .create_group_with(&dav(), "home", &home, "friends", "generic")
+                .create_group_with(&server.dav(), "home", &home, "friends", "generic")
                 .is_err()
         );
         let sail = backend
-            .create_group_with(&dav(), "work", &work, "Sailing", "generic")
+            .create_group_with(&server.dav(), "work", &work, "Sailing", "generic")
             .unwrap();
         let written = server.writes();
         assert!(
@@ -1733,7 +1765,7 @@ pub(crate) mod tests {
             "{written:?}"
         );
         backend
-            .add_to_group_with(&dav(), &sail, &server.url(KENJI.0))
+            .add_to_group_with(&server.dav(), &sail, &server.url(KENJI.0))
             .unwrap();
         assert_eq!(group(&backend, "Sailing").1, ["kenji"]);
         assert_eq!(names(&backend).len(), 5);
@@ -1743,7 +1775,13 @@ pub(crate) mod tests {
             let server = Server::new(&[KENJI]);
             let backend = server.read(&["work"]);
             backend
-                .create_group_with(&dav(), "work", &server.url("/work/book/"), "Crew", provider)
+                .create_group_with(
+                    &server.dav(),
+                    "work",
+                    &server.url("/work/book/"),
+                    "Crew",
+                    provider,
+                )
                 .unwrap();
             assert_eq!(server.writes().len(), writes, "{provider}");
             assert!(group(&backend, "Crew").1.is_empty());
@@ -1756,18 +1794,20 @@ pub(crate) mod tests {
         let backend = server.read(&["home", "work"]);
         let (friends, _) = group(&backend, "Friends");
         server.fail(&format!("PUT {}", OWEN.0));
-        let why = backend.delete_group_with(&dav(), &friends).unwrap_err();
+        let why = backend
+            .delete_group_with(&server.dav(), &friends)
+            .unwrap_err();
         assert!(why.contains("Owen Ellis") && !why.contains("Nena"), "{why}");
         assert_eq!(group(&backend, "Friends").1, ["owen"]);
         assert!(server.card(NENA.0).contains("\r\nCATEGORIES:Family\r\n"));
         server.heal();
-        backend.delete_group_with(&dav(), &friends).unwrap();
+        backend.delete_group_with(&server.dav(), &friends).unwrap();
         assert!(!server.card(OWEN.0).contains("CATEGORIES"));
         assert!(!backend.groups().iter().any(|group| group.name == "Friends"));
 
         let (tide, _) = group(&backend, "Low Tide");
         server.writes();
-        backend.delete_group_with(&dav(), &tide).unwrap();
+        backend.delete_group_with(&server.dav(), &tide).unwrap();
         assert_eq!(server.writes(), [format!("DELETE {} 1", TIDE.0)]);
         assert_eq!(names(&backend).len(), 5);
     }
@@ -1792,7 +1832,7 @@ pub(crate) mod tests {
 
         backend
             .regroup_with(
-                &dav(),
+                &server.dav(),
                 &server.url(INES.0),
                 &[],
                 std::slice::from_ref(&shown),
@@ -1801,7 +1841,7 @@ pub(crate) mod tests {
         assert!(group(&backend, "Neap Tide").1.is_empty(), "still in it");
 
         backend
-            .rename_group_with(&dav(), &shown, "High Tide")
+            .rename_group_with(&server.dav(), &shown, "High Tide")
             .unwrap();
         assert!(server.card(TIDE.0).contains("FN:High Tide"));
         assert_eq!(group(&backend, "High Tide").0.cards.len(), 1);
@@ -1815,11 +1855,11 @@ pub(crate) mod tests {
         server.served.lock().unwrap().files.remove(TIDE.0);
         server.sync(&backend, &["home", "work"]);
 
-        let why = backend.rename_group_with(&dav(), &shown, "High Tide");
+        let why = backend.rename_group_with(&server.dav(), &shown, "High Tide");
         assert_eq!(why, Err("that group is no longer there".to_owned()));
         // Nobody is in a group whose card is gone, which is what was asked for.
         backend
-            .regroup_with(&dav(), &server.url(INES.0), &[], &[shown])
+            .regroup_with(&server.dav(), &server.url(INES.0), &[], &[shown])
             .unwrap();
         assert!(server.writes().is_empty());
     }
@@ -1837,7 +1877,7 @@ pub(crate) mod tests {
         }
         server.sync(&backend, &["home", "work"]);
 
-        let answer = backend.regroup_with(&dav(), &server.url(INES.0), &[], &[shown]);
+        let answer = backend.regroup_with(&server.dav(), &server.url(INES.0), &[], &[shown]);
         assert!(answer.is_err(), "{answer:?}");
     }
 
@@ -1846,15 +1886,17 @@ pub(crate) mod tests {
         let server = server();
         let backend = server.read(&["home", "work"]);
         let work = server.url("/work/book/");
-        let bad = (backend.create_group_with(&dav(), "work", &work, "Bad", "generic")).unwrap();
-        let good = (backend.create_group_with(&dav(), "work", &work, "Good", "generic")).unwrap();
+        let bad =
+            (backend.create_group_with(&server.dav(), "work", &work, "Bad", "generic")).unwrap();
+        let good =
+            (backend.create_group_with(&server.dav(), "work", &work, "Good", "generic")).unwrap();
         let (tide, _) = group(&backend, "Low Tide");
         for url in [&bad.cards[0].0, &tide.cards[0].0] {
             server.fail(&format!("PUT {}", &url[url.find("/work").unwrap()..]));
         }
 
         let why = backend
-            .regroup_with(&dav(), &server.url(INES.0), &[bad, good], &[tide])
+            .regroup_with(&server.dav(), &server.url(INES.0), &[bad, good], &[tide])
             .unwrap_err();
         assert_eq!(
             why,
@@ -1871,7 +1913,7 @@ pub(crate) mod tests {
         server.lose(&format!("PUT {}", TIDE.0));
         let why = backend
             .regroup_with(
-                &dav(),
+                &server.dav(),
                 &server.url(INES.0),
                 &[],
                 std::slice::from_ref(&tide),
@@ -1881,7 +1923,8 @@ pub(crate) mod tests {
             why,
             "Maybe still in “Low Tide”: the server didn’t answer, so it may have gone through."
         );
-        let why = (backend.add_people_with(&dav(), &tide, &[server.url(KENJI.0)])).unwrap_err();
+        let why =
+            (backend.add_people_with(&server.dav(), &tide, &[server.url(KENJI.0)])).unwrap_err();
         assert_eq!(
             why,
             "Maybe not added: Kenji Arai. The server didn’t answer, so it may have gone through."
@@ -1890,7 +1933,7 @@ pub(crate) mod tests {
         server.lose(&format!("PUT {}", OWEN.0));
         server.fail(&format!("PUT {}", NENA.0));
         let (friends, _) = group(&backend, "Friends");
-        let why = (backend.rename_group_with(&dav(), &friends, "Sailing")).unwrap_err();
+        let why = (backend.rename_group_with(&server.dav(), &friends, "Sailing")).unwrap_err();
         assert_eq!(
             why,
             "Still in “Friends”: Nena Garcia. The server refused. Maybe still in “Friends”: \
@@ -1907,7 +1950,7 @@ pub(crate) mod tests {
         assert_eq!(members, ["ines", "kenji"]);
         server.add_line(TIDE.0, "X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:new");
 
-        let why = backend.delete_group_with(&dav(), &shown);
+        let why = backend.delete_group_with(&server.dav(), &shown);
         assert_eq!(why, Err(CHANGED.to_owned()));
         assert!(server.card(KENJI.0).contains("Low Tide"), "his word stays");
         assert!(!server.card(TIDE.0).is_empty());
@@ -1926,17 +1969,18 @@ pub(crate) mod tests {
             }
             assert!(
                 backend
-                    .rename_group_with(&dav(), &friends, "Sailing")
+                    .rename_group_with(&server.dav(), &friends, "Sailing")
                     .is_err()
             );
             server.heal();
             if backend.groups().iter().all(|group| group.name != "Sailing") {
-                (backend.create_group_with(&dav(), "home", &home, "Sailing", "generic")).unwrap();
+                (backend.create_group_with(&server.dav(), "home", &home, "Sailing", "generic"))
+                    .unwrap();
             }
             let (sailing, _) = group(&backend, "Sailing");
-            (backend.add_to_group_with(&dav(), &sailing, &server.url(MAYA.0))).unwrap();
+            (backend.add_to_group_with(&server.dav(), &sailing, &server.url(MAYA.0))).unwrap();
 
-            let again = backend.rename_group_with(&dav(), &friends, "Sailing");
+            let again = backend.rename_group_with(&server.dav(), &friends, "Sailing");
             assert_eq!(
                 again,
                 Err("there is already a group called “Sailing”".to_owned())
@@ -1953,13 +1997,13 @@ pub(crate) mod tests {
         server.lose(&format!("PUT {}", NENA.0));
         assert!(
             backend
-                .rename_group_with(&dav(), &friends, "Sailing")
+                .rename_group_with(&server.dav(), &friends, "Sailing")
                 .is_err()
         );
         server.sync(&backend, &["home", "work"]);
 
         backend
-            .rename_group_with(&dav(), &friends, "Sailing")
+            .rename_group_with(&server.dav(), &friends, "Sailing")
             .unwrap();
         assert_eq!(group(&backend, "Sailing").1, ["nena", "owen"]);
     }
@@ -1971,20 +2015,20 @@ pub(crate) mod tests {
         let (shown, _) = group(&backend, "Low Tide");
         server.add_line(TIDE.0, "X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:kenji");
         // Not yet synced: the server refuses.
-        assert!(backend.delete_group_with(&dav(), &shown).is_err());
+        assert!(backend.delete_group_with(&server.dav(), &shown).is_err());
         assert!(server.card(TIDE.0).contains("urn:uuid:kenji"));
         // Synced since the page was built: not even asked.
         server.sync(&backend, &["home", "work"]);
         server.writes();
         assert_eq!(
-            backend.delete_group_with(&dav(), &shown),
+            backend.delete_group_with(&server.dav(), &shown),
             Err(CHANGED.to_owned())
         );
         assert!(server.writes().is_empty());
         assert!(server.card(TIDE.0).contains("urn:uuid:kenji"));
         // The page as it is drawn now.
         let (shown, _) = group(&backend, "Low Tide");
-        backend.delete_group_with(&dav(), &shown).unwrap();
+        backend.delete_group_with(&server.dav(), &shown).unwrap();
         assert!(server.card(TIDE.0).is_empty());
         assert_eq!(names(&backend).len(), 5);
     }
@@ -1998,7 +2042,7 @@ pub(crate) mod tests {
         server.sync(&backend, &["home", "work"]);
         server.writes();
         assert_eq!(
-            backend.delete_group_with(&dav(), &shown),
+            backend.delete_group_with(&server.dav(), &shown),
             Err(CHANGED.to_owned())
         );
         assert!(server.writes().is_empty());
@@ -2006,7 +2050,7 @@ pub(crate) mod tests {
         // With Maya shown in it too, it goes, and each card keeps every other line.
         let (shown, _) = group(&backend, "Friends");
         let before = server.card(MAYA.0);
-        backend.delete_group_with(&dav(), &shown).unwrap();
+        backend.delete_group_with(&server.dav(), &shown).unwrap();
         // The writer's order is its own.
         let lines = |card: &str| {
             let mut lines: Vec<String> = card.lines().map(str::to_owned).collect();
@@ -2027,7 +2071,11 @@ pub(crate) mod tests {
         server.served.lock().unwrap().files.remove(TIDE.0);
         server.sync(&backend, &["home", "work"]);
         let kenji = server.url(KENJI.0);
-        assert!(backend.add_to_group_with(&dav(), &shown, &kenji).is_err());
+        assert!(
+            backend
+                .add_to_group_with(&server.dav(), &shown, &kenji)
+                .is_err()
+        );
         assert!(server.writes().is_empty(), "no word takes the card's place");
     }
 
@@ -2037,7 +2085,9 @@ pub(crate) mod tests {
         let backend = server.read(&["home", "work"]);
         let (tide, _) = group(&backend, "Low Tide");
         let people = [server.url(KENJI.0), server.url(MAYA.0)];
-        let why = backend.add_people_with(&dav(), &tide, &people).unwrap_err();
+        let why = backend
+            .add_people_with(&server.dav(), &tide, &people)
+            .unwrap_err();
         assert!(
             why.contains("Maya Castillo") && !why.contains("Kenji"),
             "{why}"
@@ -2053,12 +2103,12 @@ pub(crate) mod tests {
         let (family, _) = group(&backend, "Family");
         let nena = server.url(NENA.0);
         backend
-            .regroup_with(&dav(), &nena, &[], &[friends.clone(), family])
+            .regroup_with(&server.dav(), &nena, &[], &[friends.clone(), family])
             .unwrap();
         assert!(!server.card(NENA.0).contains("CATEGORIES"));
         server.fail(&format!("PUT {}", NENA.0));
         let why = backend
-            .regroup_with(&dav(), &nena, &[friends], &[])
+            .regroup_with(&server.dav(), &nena, &[friends], &[])
             .unwrap_err();
         assert!(why.contains("“Friends”"), "{why}");
     }
@@ -2070,24 +2120,26 @@ pub(crate) mod tests {
         let (friends, _) = group(&backend, "Friends");
         assert!(
             backend
-                .rename_group_with(&dav(), &friends, "Family")
+                .rename_group_with(&server.dav(), &friends, "Family")
                 .is_err(),
             "not into another group"
         );
         server.fail(&format!("PUT {}", OWEN.0));
         let why = backend
-            .rename_group_with(&dav(), &friends, "Sailing")
+            .rename_group_with(&server.dav(), &friends, "Sailing")
             .unwrap_err();
         assert!(why.contains("Owen Ellis"), "{why}");
         server.heal();
         backend
-            .rename_group_with(&dav(), &friends, "Sailing")
+            .rename_group_with(&server.dav(), &friends, "Sailing")
             .unwrap();
         assert_eq!(group(&backend, "Sailing").1, ["nena", "owen"]);
         assert!(!backend.groups().iter().any(|group| group.name == "Friends"));
 
         let (tide, _) = group(&backend, "Low Tide");
-        backend.rename_group_with(&dav(), &tide, "Neap").unwrap();
+        backend
+            .rename_group_with(&server.dav(), &tide, "Neap")
+            .unwrap();
         assert!(
             server
                 .card(TIDE.0)

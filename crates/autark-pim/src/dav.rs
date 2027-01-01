@@ -49,6 +49,7 @@ pub const CHANGED: &str = "Changed since you opened it. Refresh and try again.";
 
 pub struct Dav {
     auth: Auth,
+    server: String,
 }
 
 /// One `response` of a multistatus: its address and its properties by local name.
@@ -59,8 +60,13 @@ pub struct Entry {
 }
 
 impl Dav {
-    pub fn new(auth: Auth) -> Dav {
-        Dav { auth }
+    /// `server` is the address the account signed in to: what signs it in is sent there (or to its provider's
+    /// documented other host) and nowhere else, whatever the server's replies name.
+    pub fn new(auth: Auth, server: &str) -> Dav {
+        Dav {
+            auth,
+            server: server.to_owned(),
+        }
     }
 
     /// Sends one request, returning the status, the ETag header and the body.
@@ -74,7 +80,7 @@ impl Dav {
         let authorization = self.auth.header();
         let mut all: Vec<(&str, &str)> = vec![("Authorization", &authorization)];
         all.extend_from_slice(headers);
-        let response = crate::http::request(method, url, &all, body.as_bytes())?;
+        let response = crate::http::request(&self.server, method, url, &all, body.as_bytes())?;
         let etag = response
             .header("etag")
             .trim_matches('"')
@@ -516,6 +522,80 @@ mod tests {
         )
     }
 
+    fn signed_in(server: &str) -> Dav {
+        let auth = Auth::Basic {
+            user: "ada".into(),
+            password: "pw".into(),
+        };
+        Dav::new(auth, server)
+    }
+
+    /// Where a redirect or a reply would send us: it answers anything, and must not be asked.
+    fn elsewhere() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        serve(vec![
+            ("PROPFIND", "/", 207, "", multistatus("")),
+            ("REPORT", "/", 207, "", multistatus("")),
+            ("PUT", "/", 201, "", String::new()),
+            ("DELETE", "/", 204, "", String::new()),
+        ])
+    }
+
+    #[test]
+    fn a_redirect_to_another_server_does_not_take_the_password() {
+        let (other, asked) = elsewhere();
+        let location = format!("Location: http://127.0.0.1:{other}/\r\n").leak();
+        let (port, _) = serve(vec![("PROPFIND", "/", 301, location, String::new())]);
+        let base = format!("http://127.0.0.1:{port}/");
+        let found = signed_in(&base).discover(&base);
+        assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
+        let why = found.unwrap_err();
+        assert!(
+            why.contains(&format!("127.0.0.1:{other}")) && why.contains("sign-in"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn an_address_in_a_reply_does_not_take_the_password() {
+        let (other, asked) = elsewhere();
+        let principal = multistatus(&format!(
+            "<d:response><d:href>/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>http://127.0.0.1:{other}/p/</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+        ));
+        let (port, _) = serve(vec![("PROPFIND", "/", 207, "", principal)]);
+        let base = format!("http://127.0.0.1:{port}/");
+        let dav = signed_in(&base);
+        let found = dav.discover(&base);
+        // The addresses a book lists are read, written and deleted later.
+        let there = format!("http://127.0.0.1:{other}/card/a.vcf");
+        let listed = dav.contacts(&there);
+        let put = dav.put(&there, "x", "text/vcard", None);
+        let deleted = dav.delete(&there, "e1");
+        assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
+        assert!(found.is_err() && listed.is_err() && put.is_err() && deleted.is_err());
+    }
+
+    #[test]
+    fn an_account_signed_in_over_https_sends_nothing_in_the_clear() {
+        let (port, asked) = elsewhere();
+        let dav = signed_in(&format!("https://127.0.0.1:{port}/"));
+        let listed = dav.contacts(&format!("http://127.0.0.1:{port}/card/"));
+        assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
+        assert!(listed.is_err());
+    }
+
+    #[test]
+    fn a_redirect_on_the_same_server_is_followed() {
+        let (port, seen) = serve(vec![
+            ("PROPFIND", "/new/", 207, "", multistatus("")),
+            ("PROPFIND", "/", 301, "Location: /new/\r\n", String::new()),
+        ]);
+        let base = format!("http://127.0.0.1:{port}/");
+        assert_eq!(signed_in(&base).discover(&base), Ok(None));
+        let seen = seen.lock().unwrap();
+        assert!(seen[1].starts_with("PROPFIND /new/"), "{seen:?}");
+        assert!(seen[1].contains("Authorization: Basic "), "{seen:?}");
+    }
+
     #[test]
     fn a_whole_conversation_with_a_server() {
         let principal = multistatus(
@@ -547,10 +627,7 @@ mod tests {
             ("DELETE", "/card/work/a.vcf", 204, "", String::new()),
         ]);
         let base = format!("http://127.0.0.1:{port}/");
-        let dav = Dav::new(Auth::Basic {
-            user: "ada".into(),
-            password: "pw".into(),
-        });
+        let dav = signed_in(&base);
         let found = dav.discover(&base).unwrap().unwrap();
         assert_eq!(
             found,
@@ -598,7 +675,7 @@ mod tests {
         );
         assert!(seen.contains("addressbook-query"));
         assert!(
-            Dav::new(Auth::Bearer("t".into()))
+            Dav::new(Auth::Bearer("t".into()), "http://example.com/")
                 .discover("http://example.com/")
                 .unwrap_err()
                 .contains("only https")
